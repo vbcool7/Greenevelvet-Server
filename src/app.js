@@ -25,6 +25,7 @@ import bannerRouter from "./routes/banner.route.js";
 import reelsRouter from "./routes/reels.route.js";
 import feedbackRouter from "./routes/feeback.route.js";
 import liveCamRouter from "./routes/livecamRouter.js";
+import websiteTemplateRouter from "./routes/websiteTemplateRoutes.js";
 
 const app = express();
 
@@ -110,6 +111,8 @@ app.use("/feedback", feedbackRouter);
 // Live Cam Module Routes
 app.use("/livecam", liveCamRouter);
 app.use("/api/livecam", liveCamRouter);
+
+app.use("/templates", websiteTemplateRouter);
 
 /* Global Error Handler */
 app.use((err, req, res, next) => {
