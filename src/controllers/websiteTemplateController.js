@@ -16,6 +16,28 @@ const ALLOWED_THEME_KEYS = [
   "borderRadius",
 ];
 
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const applySearchFilter = (query, searchParam) => {
+  if (typeof searchParam !== "string" || !searchParam.trim()) {
+    return;
+  }
+
+  const rawTerm = searchParam.trim();
+  const safeTerm = escapeRegex(rawTerm);
+  const orConditions = [
+    { name: { $regex: safeTerm, $options: "i" } },
+    { templateCode: { $regex: safeTerm, $options: "i" } },
+  ];
+
+  const numericMatch = rawTerm.replace(/^#?v?/i, "");
+  if (/^\d+$/.test(numericMatch)) {
+    orConditions.push({ variantNumber: Number(numericMatch) });
+  }
+
+  query.$or = orConditions;
+};
+
 // Public / Preview Endpoint: TemplatePreviewPage ke liye single template + sampleData
 export const getTemplatePreview = async (req, res) => {
   try {
@@ -50,13 +72,15 @@ export const getActiveTemplates = async (req, res) => {
   try {
     const query = { isActive: true };
 
-    if (req.query.layoutKey) {
+    if (req.query.layoutKey && req.query.layoutKey !== "all") {
       query.layoutKey = String(req.query.layoutKey).trim().toLowerCase();
     }
 
     if (["free", "vip"].includes(req.query.tier)) {
       query.tier = req.query.tier;
     }
+
+    applySearchFilter(query, req.query.search);
 
     const templates = await WebsiteTemplate.find(query)
       .select("-sampleData")
@@ -81,7 +105,7 @@ export const getAllTemplatesAdmin = async (req, res) => {
   try {
     const query = {};
 
-    if (req.query.layoutKey) {
+    if (req.query.layoutKey && req.query.layoutKey !== "all") {
       query.layoutKey = String(req.query.layoutKey).trim().toLowerCase();
     }
 
@@ -89,13 +113,16 @@ export const getAllTemplatesAdmin = async (req, res) => {
       query.tier = req.query.tier;
     }
 
-    if (typeof req.query.search === "string" && req.query.search.trim()) {
-      const term = req.query.search.trim();
-      query.$or = [
-        { name: { $regex: term, $options: "i" } },
-        { templateCode: { $regex: term, $options: "i" } },
-      ];
+    if (req.query.status === "active" || req.query.isActive === "true") {
+      query.isActive = true;
+    } else if (
+      req.query.status === "inactive" ||
+      req.query.isActive === "false"
+    ) {
+      query.isActive = false;
     }
+
+    applySearchFilter(query, req.query.search);
 
     const templates = await WebsiteTemplate.find(query)
       .select("-sampleData")

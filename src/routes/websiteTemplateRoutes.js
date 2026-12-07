@@ -19,12 +19,12 @@ websiteTemplateRouter.get("/templates/active", getActiveTemplates);
 
 // Admin Management Routes
 websiteTemplateRouter.get(
-  "/admin/templates",
+  "/fetch-all-templates",
   protect(["Admin"]),
   getAllTemplatesAdmin,
 );
 websiteTemplateRouter.patch(
-  "/admin/templates/:id",
+  "/update-templates/:id",
   protect(["Admin"]),
   updateTemplateAdmin,
 );
