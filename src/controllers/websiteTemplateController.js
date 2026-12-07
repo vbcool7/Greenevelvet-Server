@@ -1,11 +1,30 @@
 import WebsiteTemplate from "../models/WebsiteTemplate.js";
 
+const ALLOWED_THEME_KEYS = [
+  "mode",
+  "bgPrimary",
+  "bgSurface",
+  "bgDark",
+  "textPrimary",
+  "textMuted",
+  "accentPrimary",
+  "accentSecondary",
+  "accentText",
+  "borderColor",
+  "fontHeading",
+  "fontBody",
+  "borderRadius",
+];
+
 // Public / Preview Endpoint: TemplatePreviewPage ke liye single template + sampleData
 export const getTemplatePreview = async (req, res) => {
   try {
-    const { templateCode } = req.params;
+    const normalizedCode = (req.params.templateCode || "").trim().toLowerCase();
 
-    const template = await WebsiteTemplate.findOne({ templateCode }).lean();
+    const template = await WebsiteTemplate.findOne({
+      templateCode: normalizedCode,
+    }).lean();
+
     if (!template) {
       return res.status(404).json({
         success: false,
@@ -29,7 +48,17 @@ export const getTemplatePreview = async (req, res) => {
 // Model Builder Endpoint: Sirf active templates (without heavy sampleData)
 export const getActiveTemplates = async (req, res) => {
   try {
-    const templates = await WebsiteTemplate.find({ isActive: true })
+    const query = { isActive: true };
+
+    if (req.query.layoutKey) {
+      query.layoutKey = String(req.query.layoutKey).trim().toLowerCase();
+    }
+
+    if (["free", "vip"].includes(req.query.tier)) {
+      query.tier = req.query.tier;
+    }
+
+    const templates = await WebsiteTemplate.find(query)
       .select("-sampleData")
       .sort({ layoutKey: 1, variantNumber: 1 })
       .lean();
@@ -50,7 +79,25 @@ export const getActiveTemplates = async (req, res) => {
 // Admin Endpoint: Saare templates list karne ke liye
 export const getAllTemplatesAdmin = async (req, res) => {
   try {
-    const templates = await WebsiteTemplate.find({})
+    const query = {};
+
+    if (req.query.layoutKey) {
+      query.layoutKey = String(req.query.layoutKey).trim().toLowerCase();
+    }
+
+    if (["free", "vip"].includes(req.query.tier)) {
+      query.tier = req.query.tier;
+    }
+
+    if (typeof req.query.search === "string" && req.query.search.trim()) {
+      const term = req.query.search.trim();
+      query.$or = [
+        { name: { $regex: term, $options: "i" } },
+        { templateCode: { $regex: term, $options: "i" } },
+      ];
+    }
+
+    const templates = await WebsiteTemplate.find(query)
       .select("-sampleData")
       .sort({ layoutKey: 1, variantNumber: 1 })
       .lean();
@@ -68,7 +115,7 @@ export const getAllTemplatesAdmin = async (req, res) => {
   }
 };
 
-// Admin Endpoint: isActive, tier, name, ya thumbnailUrl update karne ke liye
+// Admin Endpoint: isActive, tier, name, thumbnailUrl, ya themeConfig update karne ke liye
 export const updateTemplateAdmin = async (req, res) => {
   try {
     const { id } = req.params;
@@ -88,6 +135,24 @@ export const updateTemplateAdmin = async (req, res) => {
 
     if (typeof req.body.thumbnailUrl === "string") {
       updates.thumbnailUrl = req.body.thumbnailUrl.trim();
+    }
+
+    if (req.body.themeConfig && typeof req.body.themeConfig === "object") {
+      for (const key of ALLOWED_THEME_KEYS) {
+        if (
+          typeof req.body.themeConfig[key] === "string" &&
+          req.body.themeConfig[key].trim()
+        ) {
+          updates[`themeConfig.${key}`] = req.body.themeConfig[key].trim();
+        }
+      }
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "No valid fields provided for update",
+      });
     }
 
     const updated = await WebsiteTemplate.findByIdAndUpdate(
