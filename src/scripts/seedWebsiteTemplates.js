@@ -1,5 +1,7 @@
 import dotenv from "dotenv";
 dotenv.config();
+import path from "path";
+import { fileURLToPath } from "url";
 import mongoose from "mongoose";
 import WebsiteTemplate from "../models/WebsiteTemplate.js";
 import {
@@ -8,6 +10,12 @@ import {
 } from "../../../greene-velvet/src/data/layout1Variants.js";
 
 import { sampleTemplateData } from "../../../greene-velvet/src/data/sampleTemplateData.js";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// Load .env from Server root (D:\GreeneVelvet\Server\.env)
+dotenv.config({ path: path.resolve(__dirname, "../../.env") });
 
 const LAYOUT_CONFIGS = [
   { prefix: "l1", layoutKey: "layout_1", label: "Signature" },
