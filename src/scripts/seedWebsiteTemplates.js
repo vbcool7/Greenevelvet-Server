@@ -1,4 +1,5 @@
-import "dotenv/config";
+import dotenv from "dotenv";
+dotenv.config();
 import mongoose from "mongoose";
 import WebsiteTemplate from "../models/WebsiteTemplate.js";
 import {
@@ -6,7 +7,7 @@ import {
   getContrastText,
 } from "../../../greene-velvet/src/data/layout1Variants.js";
 
-import {sampleTemplateData} from "../../../greene-velvet/src/data/sampleTemplateData.js";
+import { sampleTemplateData } from "../../../greene-velvet/src/data/sampleTemplateData.js";
 
 const LAYOUT_CONFIGS = [
   { prefix: "l1", layoutKey: "layout_1", label: "Signature" },
