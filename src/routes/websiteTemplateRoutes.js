@@ -15,7 +15,7 @@ websiteTemplateRouter.get(
   "/templates/preview/:templateCode",
   getTemplatePreview,
 );
-websiteTemplateRouter.get("/templates/active", getActiveTemplates);
+websiteTemplateRouter.get("/fetch-all-active-templates", protect(["Escort"]), getActiveTemplates);
 
 // Admin Management Routes
 websiteTemplateRouter.get(

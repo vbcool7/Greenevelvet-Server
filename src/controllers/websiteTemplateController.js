@@ -75,11 +75,7 @@ export const getActiveTemplates = async (req, res) => {
     if (req.query.layoutKey && req.query.layoutKey !== "all") {
       query.layoutKey = String(req.query.layoutKey).trim().toLowerCase();
     }
-
-    if (["free", "vip"].includes(req.query.tier)) {
-      query.tier = req.query.tier;
-    }
-
+  
     applySearchFilter(query, req.query.search);
 
     const templates = await WebsiteTemplate.find(query)
