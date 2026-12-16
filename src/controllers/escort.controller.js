@@ -39,7 +39,6 @@ import AdminModel from "../models/adminModel.js";
 import NotificationModel from "../models/notificationModel.js";
 import PendingEscortModel from "../models/PendingEscortModel.js";
 import subcribedModel from "../models/subcribedplanModel.js";
-import { inflate } from "zlib";
 
 // change password
 export const escortChangePassword = async (request, response) => {
