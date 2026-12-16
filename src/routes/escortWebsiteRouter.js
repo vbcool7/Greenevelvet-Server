@@ -1,9 +1,12 @@
 import { Router } from "express";
 import { protect } from "../middleware/auth.js";
 import upload from "../middleware/multer.js";
-import { getMyWebsite, saveStep3Content } from "../controllers/escortWebsite.controller.js";
+import { getEscortDetails, getMyWebsite, saveStep3Content } from "../controllers/escortWebsite.controller.js";
 
 const erscortWebsiteRouter = Router();
+
+erscortWebsiteRouter.get("/get-escort-details", protect(["Escort"]), getEscortDetails);
+erscortWebsiteRouter.get("/my-website", protect(["Escort"]), getMyWebsite);
 
 erscortWebsiteRouter.post(
   "/step3-save-content",
@@ -17,7 +20,5 @@ erscortWebsiteRouter.post(
   ]),
   saveStep3Content,
 );
-
-erscortWebsiteRouter.get("/my-website", protect(["Escort"]), getMyWebsite);
 
 export default erscortWebsiteRouter;

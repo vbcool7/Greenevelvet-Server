@@ -1,9 +1,9 @@
 import mongoose from "mongoose";
 import cloudinary from "../config/cloudinary.js";
-
 import EscortWebsiteModel from "../models/escortWebsiteModel.js";
 import WebsiteTemplateModel from "../models/WebsiteTemplate.js";
-
+import EscortModel from "../models/escortModel.js";
+import { decrypt, encrypt } from "../utils/crypto.js";
 import { uploadFromCloudinary } from "../utils/uploadFromCloudinary.js";
 import uploadImageCloudinary from "../utils/uploadImageCloudinary.js";
 import uploadVideoCloudinary from "../utils/uploadVideoCloudinary.js";
@@ -76,6 +76,151 @@ const cleanupUploads = async (uploadedFiles) => {
     ),
   );
 };
+
+// fetch escort details
+export async function getEscortDetails(req, res) {
+  try {
+    const userId = req.user?._id || req.user?.id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        error: true,
+        message: "Unauthorized user",
+      });
+    }
+
+    // Fetch only the fields required for website content.
+    const escort = await EscortModel.findOne({
+      _id: userId,
+      role: "Escort",
+    })
+      .select(
+        [
+          "name",
+          "email",
+          "mobile",
+          "country",
+          "city",
+          "about",
+          "highlights",
+          "avatar",
+          "gallery",
+          "gender",
+          "age",
+          "sexuality",
+          "height",
+          "bustSize",
+          "hairColor",
+          "hairStyle",
+          "ethnicity",
+          "eyeColor",
+          "dressSize",
+          "speakingLanguage",
+          "preferData",
+        ].join(" "),
+      )
+      .lean();
+
+    if (!escort) {
+      return res.status(404).json({
+        success: false,
+        error: true,
+        message: "Escort not found",
+      });
+    }
+
+    // Decrypt mobile number.
+    let mobile = "";
+
+    try {
+      if (escort.mobile) {
+        const encryptedMobile = escort.mobile.startsWith("enc:")
+          ? escort.mobile.replace("enc:", "")
+          : escort.mobile;
+
+        mobile = decrypt(encryptedMobile) || "";
+      }
+    } catch (error) {
+      mobile = "";
+    }
+
+    // Only approved gallery media will be used.
+    const approvedPhotos = (escort.gallery?.photos || [])
+      .filter((photo) => photo.status === "Approved" && photo.url)
+      .map((photo) => ({
+        url: photo.url,
+        public_id: photo.public_id || "",
+      }));
+
+    const approvedVideos = (escort.gallery?.videos || [])
+      .filter((video) => video.status === "Approved" && video.url)
+      .map((video) => ({
+        url: video.url,
+        public_id: video.public_id || "",
+      }));
+
+    const data = {
+      displayName: escort.name || "",
+      email: escort.email || "",
+      phone: mobile,
+
+      city: escort.city || "",
+      country: escort.country || "",
+      location: [escort.city, escort.country].filter(Boolean).join(", "),
+
+      shortAbout: escort.highlights || "",
+      about: escort.about || "",
+
+      // Avatar goes into secondaryImage.
+      secondaryImage: escort.avatar?.url || "",
+
+      // Hero image will be uploaded by the escort.
+      heroImage: "",
+
+      age: escort.age ?? "",
+      Gender: escort.gender || "",
+      Sexuality: escort.sexuality || "",
+      height: escort.height ?? "",
+      Bust: escort.bustSize || "",
+      HairColor: escort.hairColor || "",
+      HairStyle: escort.hairStyle || "",
+      ethnicity: escort.ethnicity || "",
+      Eyes: escort.eyeColor || "",
+      dressSize: escort.dressSize || "",
+      language: escort.speakingLanguage || [],
+
+      prefer: escort.preferData || [],
+
+      gallery: {
+        photos: approvedPhotos.map((photo) => ({
+          url: photo.url,
+          caption: "",
+        })),
+        videos: approvedVideos.map((video) => ({
+          url: video.url,
+          thumbnail: "",
+          caption: "",
+        })),
+      },
+    };
+
+    return res.status(200).json({
+      success: true,
+      error: false,
+      message: "Escort website details fetched successfully",
+      data,
+    });
+  } catch (error) {
+    console.error("Fetch escort website details error:", error);
+
+    return res.status(500).json({
+      success: false,
+      error: true,
+      message: error.message || "Internal server error",
+    });
+  }
+}
 
 // Save Step 3 Content - Create or Update Draft
 export const saveStep3Content = async (req, res) => {
