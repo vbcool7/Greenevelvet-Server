@@ -140,23 +140,8 @@ const escortWebsiteSchema = new mongoose.Schema(
 
     // 2. Step 2: Customized Theme (Aligned with WebsiteTemplate.themeConfig)
     customTheme: {
-      mode: { type: String, enum: ["dark", "light"], default: "dark" },
-      bgPrimary: { type: String, default: "#000000" },
-      bgSurface: { type: String, default: "#121212" },
-      bgDark: { type: String, default: "#080608" },
-      textPrimary: { type: String, default: "#FFFFFF" },
-      textMuted: { type: String, default: "#A1A1AA" },
-      accentPrimary: { type: String, default: "#00A68F" },
-      accentSecondary: { type: String, default: "#D4AF37" },
-      accentText: { type: String, default: "#FFFFFF" },
-      borderColor: { type: String, default: "#27272A" },
-      fontHeading: { type: String, default: "Playfair Display" },
-      fontBody: { type: String, default: "Inter" },
-      borderRadius: { type: String, default: "12px" },
-      extra: {
-        type: mongoose.Schema.Types.Mixed,
-        default: {},
-      },
+      type: mongoose.Schema.Types.Mixed,
+      default: {},
     },
 
     // 3. Step 3: Website Content (Mapped to sampleTemplateData)
@@ -191,7 +176,10 @@ const escortWebsiteSchema = new mongoose.Schema(
       height: { type: String, default: "", trim: true },
       dressSize: { type: String, default: "", trim: true },
       ethnicity: { type: String, default: "", trim: true },
-      language: { type: String, default: "", trim: true },
+      language: {
+        type: [String],
+        default: [],
+      },
 
       Bust: { type: String, default: "", trim: true },
       HairColor: { type: String, default: "", trim: true },

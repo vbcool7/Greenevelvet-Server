@@ -137,6 +137,7 @@ const validateImageMap = (files = [], imageMap = [], fieldName = "") => {
 
 export const saveStep3Content = async (req, res) => {
   const uploadedFiles = [];
+  let databaseSaved = false;
 
   try {
     // 1. AUTH
@@ -718,15 +719,35 @@ export const saveStep3Content = async (req, res) => {
         : 4
       : 4;
 
-    // 23. IDENTIFY OLD SERVICE/DESTINATION IMAGES TO DELETE
-    // Deletion happens only after successful DB save.
+    // 23. IDENTIFY OLD CLOUDINARY IMAGES TO DELETE
+    // Only collect here. Actual deletion happens after DB save.
     const oldImagesToDelete = [];
 
-    const collectOldImagesToDelete = (oldItems, newItems) => {
-      for (const oldItem of oldItems) {
-        const oldPublicId = normalizeImage(oldItem.image).public_id;
+    const addOldImageForDeletion = (
+      oldImage,
+      newImage,
+      resourceType = "image",
+    ) => {
+      const oldPublicId = normalizeImage(oldImage).public_id;
+      const newPublicId = normalizeImage(newImage).public_id;
 
-        if (!oldPublicId) continue;
+      if (oldPublicId && oldPublicId !== newPublicId) {
+        oldImagesToDelete.push({
+          public_id: oldPublicId,
+          resource_type: resourceType,
+        });
+      }
+    };
+
+    const collectOldImagesToDelete = (
+      oldItems,
+      newItems,
+      resourceType = "image",
+    ) => {
+      for (const oldItem of oldItems) {
+        const oldImage = normalizeImage(oldItem.image);
+
+        if (!oldImage.public_id) continue;
 
         const newItem = newItems.find(
           (item) => String(item.id) === String(oldItem.id),
@@ -734,22 +755,84 @@ export const saveStep3Content = async (req, res) => {
 
         // Item removed
         if (!newItem) {
-          oldImagesToDelete.push(oldPublicId);
+          oldImagesToDelete.push({
+            public_id: oldImage.public_id,
+            resource_type: resourceType,
+          });
           continue;
         }
 
-        const newPublicId = normalizeImage(newItem.image).public_id;
-
         // Image removed or replaced
-        if (oldPublicId !== newPublicId) {
-          oldImagesToDelete.push(oldPublicId);
-        }
+        addOldImageForDeletion(oldItem.image, newItem.image, resourceType);
       }
     };
 
+    // Service and destination images
     collectOldImagesToDelete(oldServices, mergedContent.services);
 
     collectOldImagesToDelete(oldDestinations, mergedContent.destinations);
+
+    // Hero image
+    addOldImageForDeletion(existingContent.heroImage, mergedContent.heroImage);
+
+    // Secondary image
+    addOldImageForDeletion(
+      existingContent.secondaryImage,
+      mergedContent.secondaryImage,
+    );
+
+    // Profile image
+    addOldImageForDeletion(
+      existingContent.profileImage,
+      mergedContent.profileImage,
+    );
+
+    // Logo image
+    addOldImageForDeletion(existingContent.logoImage, mergedContent.logoImage);
+
+    // SEO OG image
+    addOldImageForDeletion(existingSeo.ogImage, mergedSeo.ogImage);
+
+    // Gallery photos
+    const oldGalleryPhotos = Array.isArray(oldGallery.photos)
+      ? oldGallery.photos
+      : [];
+
+    const newGalleryPhotos = Array.isArray(finalGallery.photos)
+      ? finalGallery.photos
+      : [];
+
+    collectOldImagesToDelete(
+      oldGalleryPhotos.map((item, index) => ({
+        id: item.public_id || item.url || index,
+        image: item,
+      })),
+      newGalleryPhotos.map((item, index) => ({
+        id: item.public_id || item.url || index,
+        image: item,
+      })),
+    );
+
+    // Gallery videos
+    const oldGalleryVideos = Array.isArray(oldGallery.videos)
+      ? oldGallery.videos
+      : [];
+
+    const newGalleryVideos = Array.isArray(finalGallery.videos)
+      ? finalGallery.videos
+      : [];
+
+    collectOldImagesToDelete(
+      oldGalleryVideos.map((item, index) => ({
+        id: item.public_id || item.url || index,
+        image: item,
+      })),
+      newGalleryVideos.map((item, index) => ({
+        id: item.public_id || item.url || index,
+        image: item,
+      })),
+      "video",
+    );
 
     // 24. SAVE DATABASE
     let website;
@@ -799,16 +882,28 @@ export const saveStep3Content = async (req, res) => {
       });
     }
 
-    // 25. DELETE OLD CLOUDINARY SERVICE/DESTINATION IMAGES
-    // This runs only after the DB save succeeds.
-    // A Cloudinary deletion failure will not undo the saved website.
-    const uniqueOldImages = [...new Set(oldImagesToDelete)];
+    // Database save completed successfully.
+    // Never clean up newly uploaded files after this point.
+    databaseSaved = true;
+
+    // 25. DELETE OLD CLOUDINARY IMAGES
+    // This runs only after successful DB save.
+    // Cloudinary cleanup failure must not undo the saved website.
+
+    const uniqueOldImages = [
+      ...new Map(
+        oldImagesToDelete.map((item) => [
+          `${item.resource_type}:${item.public_id}`,
+          item,
+        ]),
+      ).values(),
+    ];
 
     if (uniqueOldImages.length > 0) {
       const deletionResults = await Promise.allSettled(
-        uniqueOldImages.map((publicId) =>
-          cloudinary.uploader.destroy(publicId, {
-            resource_type: "image",
+        uniqueOldImages.map((item) =>
+          cloudinary.uploader.destroy(item.public_id, {
+            resource_type: item.resource_type,
           }),
         ),
       );
@@ -817,47 +912,7 @@ export const saveStep3Content = async (req, res) => {
         if (result.status === "rejected") {
           console.error(
             "Old Cloudinary image deletion failed:",
-            uniqueOldImages[index],
-            result.reason,
-          );
-        }
-      });
-    }
-
-    // Delete old profile/logo images only after successful DB save.
-    const oldSingleImages = [
-      {
-        oldId: normalizeImage(existingContent.profileImage).public_id,
-        newId: normalizeImage(mergedContent.profileImage).public_id,
-      },
-      {
-        oldId: normalizeImage(existingContent.logoImage).public_id,
-        newId: normalizeImage(mergedContent.logoImage).public_id,
-      },
-    ];
-
-    const imagesToDelete = [
-      ...new Set(
-        oldSingleImages
-          .filter(({ oldId, newId }) => oldId && oldId !== newId)
-          .map(({ oldId }) => oldId),
-      ),
-    ];
-
-    if (imagesToDelete.length > 0) {
-      const results = await Promise.allSettled(
-        imagesToDelete.map((publicId) =>
-          cloudinary.uploader.destroy(publicId, {
-            resource_type: "image",
-          }),
-        ),
-      );
-
-      results.forEach((result, index) => {
-        if (result.status === "rejected") {
-          console.error(
-            "Old profile/logo image deletion failed:",
-            imagesToDelete[index],
+            uniqueOldImages[index].public_id,
             result.reason,
           );
         }
@@ -882,9 +937,9 @@ export const saveStep3Content = async (req, res) => {
   } catch (error) {
     console.error("saveStep3Content error:", error);
 
-    // Cleanup newly uploaded Cloudinary files
-    // Old existing images are never deleted here.
-    if (uploadedFiles.length > 0) {
+    // Cleanup newly uploaded files ONLY if DB save failed.
+    // Existing old images are never deleted here.
+    if (!databaseSaved && uploadedFiles.length > 0) {
       await cleanupUploads(uploadedFiles);
     }
 
