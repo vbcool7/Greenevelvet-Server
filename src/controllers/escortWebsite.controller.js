@@ -8,6 +8,10 @@ import { uploadFromCloudinary } from "../utils/uploadFromCloudinary.js";
 import uploadImageCloudinary from "../utils/uploadImageCloudinary.js";
 import uploadVideoCloudinary from "../utils/uploadVideoCloudinary.js";
 
+// --------------------------------------------------
+// HELPERS
+// --------------------------------------------------
+
 // Parse JSON values sent through multipart/form-data
 const parseJSON = (value, fallback = {}) => {
   if (value === undefined || value === null || value === "") {
@@ -66,6 +70,39 @@ const stableStringify = (value) => {
 const isDifferent = (oldValue, newValue) =>
   stableStringify(oldValue ?? {}) !== stableStringify(newValue ?? {});
 
+// Normalize old string image URLs and new image objects.
+// This also supports existing records created before the schema change.
+const normalizeImage = (image) => {
+  if (typeof image === "string") {
+    return {
+      url: image,
+      public_id: "",
+    };
+  }
+
+  if (isValidObject(image)) {
+    return {
+      url: image.url || "",
+      public_id: image.public_id || "",
+    };
+  }
+
+  return {
+    url: "",
+    public_id: "",
+  };
+};
+
+const getCloudinaryUrl = (result) => result?.secure_url || result?.url || "";
+
+const validateCloudinaryResult = (result) => {
+  if (!result?.public_id || !getCloudinaryUrl(result)) {
+    throw new Error(
+      "Cloudinary upload did not return a valid URL and public_id",
+    );
+  }
+};
+
 // Cleanup newly uploaded files if database save fails
 const cleanupUploads = async (uploadedFiles) => {
   await Promise.allSettled(
@@ -75,6 +112,839 @@ const cleanupUploads = async (uploadedFiles) => {
       }),
     ),
   );
+};
+
+// Validate file-to-item ID mapping
+const validateImageMap = (files = [], imageMap = [], fieldName = "") => {
+  if (!Array.isArray(files) || !Array.isArray(imageMap)) {
+    throw new Error(`Invalid ${fieldName} image mapping`);
+  }
+
+  if (files.length !== imageMap.length) {
+    throw new Error(`Image mapping does not match uploaded ${fieldName} files`);
+  }
+
+  const uniqueIds = new Set(imageMap.map((id) => String(id)));
+
+  if (uniqueIds.size !== imageMap.length) {
+    throw new Error(`Duplicate item IDs found in ${fieldName} image mapping`);
+  }
+};
+
+// --------------------------------------------------
+// SAVE STEP 3 CONTENT - CREATE OR UPDATE DRAFT
+// --------------------------------------------------
+
+export const saveStep3Content = async (req, res) => {
+  const uploadedFiles = [];
+
+  try {
+    // 1. AUTH
+    const userId = req.user?._id || req.user?.id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized user",
+      });
+    }
+
+    // 2. PARSE MULTIPART DATA
+    let content;
+    let customTheme;
+    let seo;
+    let serviceImageMap;
+    let destinationImageMap;
+
+    try {
+      content = parseJSON(req.body.content, {});
+      customTheme = parseJSON(req.body.customTheme, {});
+      seo = parseJSON(req.body.seo, {});
+
+      serviceImageMap = parseJSON(req.body.serviceImageMap, []);
+      destinationImageMap = parseJSON(req.body.destinationImageMap, []);
+    } catch {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid JSON data",
+      });
+    }
+
+    const { templateId, websiteId } = req.body;
+
+    if (!mongoose.Types.ObjectId.isValid(templateId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid templateId is required",
+      });
+    }
+
+    if (!isValidObject(content)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid website content",
+      });
+    }
+
+    if (!isValidObject(customTheme)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid customTheme",
+      });
+    }
+
+    if (!isValidObject(seo)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid SEO data",
+      });
+    }
+
+    if (
+      !Array.isArray(serviceImageMap) ||
+      !Array.isArray(destinationImageMap)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid service or destination image mapping",
+      });
+    }
+
+    // 3. FIND EXISTING WEBSITE
+    const existingWebsite = await EscortWebsiteModel.findOne({
+      userId,
+    }).lean();
+
+    if (existingWebsite && !websiteId) {
+      return res.status(409).json({
+        success: false,
+        canCreate: false,
+        message:
+          "You already have a website. Please update your existing draft.",
+        data: {
+          websiteId: existingWebsite._id,
+          status: existingWebsite.status,
+        },
+      });
+    }
+
+    // Existing website update
+    if (existingWebsite && websiteId) {
+      if (String(existingWebsite._id) !== String(websiteId)) {
+        return res.status(403).json({
+          success: false,
+          message: "Invalid website ID",
+        });
+      }
+
+      if (existingWebsite.status !== "draft") {
+        return res.status(409).json({
+          success: false,
+          message: "Only draft websites can be updated here.",
+        });
+      }
+    }
+
+    if (!existingWebsite && websiteId) {
+      return res.status(404).json({
+        success: false,
+        message: "Website not found",
+      });
+    }
+
+    // 4. VERIFY SELECTED TEMPLATE
+    const template = await WebsiteTemplateModel.findOne({
+      _id: templateId,
+      isActive: true,
+    }).lean();
+
+    if (!template) {
+      return res.status(404).json({
+        success: false,
+        message: "Selected template not found or inactive",
+      });
+    }
+
+    const existingContent = existingWebsite?.content || {};
+    const existingTheme = existingWebsite?.customTheme || {};
+    const existingSeo = existingWebsite?.seo || {};
+
+    const oldServices = Array.isArray(existingContent.services)
+      ? existingContent.services
+      : [];
+
+    const oldDestinations = Array.isArray(existingContent.destinations)
+      ? existingContent.destinations
+      : [];
+
+    const isPaid = existingWebsite?.payment?.status === "paid";
+
+    // 5. CHECK INCOMING FILES
+    const incomingFiles = req.files || {};
+
+    const serviceFiles = incomingFiles.serviceImages || [];
+    const destinationFiles = incomingFiles.destinationImages || [];
+
+    try {
+      validateImageMap(serviceFiles, serviceImageMap, "service");
+
+      validateImageMap(destinationFiles, destinationImageMap, "destination");
+    } catch (error) {
+      return res.status(400).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
+    const hasNewHeroImage = Boolean(incomingFiles.heroImage?.length);
+    const hasNewSecondaryImage = Boolean(incomingFiles.secondaryImage?.length);
+    const hasNewPhotos = Boolean(incomingFiles.galleryPhotos?.length);
+    const hasNewVideos = Boolean(incomingFiles.galleryVideos?.length);
+    const hasNewOgImage = Boolean(incomingFiles.ogImage?.length);
+    const hasNewServiceImages = Boolean(serviceFiles.length);
+    const hasNewDestinationImages = Boolean(destinationFiles.length);
+    const hasNewProfileImage = Boolean(incomingFiles.profileImage?.length);
+
+    // 6. PREPARE CONTENT ARRAYS
+    // If arrays are not sent, preserve existing items.
+    const incomingServices = Array.isArray(content.services)
+      ? content.services
+      : oldServices;
+
+    const incomingDestinations = Array.isArray(content.destinations)
+      ? content.destinations
+      : oldDestinations;
+
+    if (
+      !incomingServices.every(
+        (item) => isValidObject(item) && item.id !== undefined,
+      )
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Every service must have a valid item ID",
+      });
+    }
+
+    if (
+      !incomingDestinations.every(
+        (item) => isValidObject(item) && item.id !== undefined,
+      )
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Every destination must have a valid item ID",
+      });
+    }
+
+    // Preserve old images if image property is omitted.
+    // Explicit null/empty image clears the previous image.
+    const preparedServices = incomingServices.map((item) => {
+      const oldItem = oldServices.find(
+        (old) => String(old.id) === String(item.id),
+      );
+
+      const image = item.image === undefined ? oldItem?.image : item.image;
+
+      return {
+        ...item,
+        image: normalizeImage(image),
+      };
+    });
+
+    const preparedDestinations = incomingDestinations.map((item) => {
+      const oldItem = oldDestinations.find(
+        (old) => String(old.id) === String(item.id),
+      );
+
+      const image = item.image === undefined ? oldItem?.image : item.image;
+
+      return {
+        ...item,
+        image: normalizeImage(image),
+      };
+    });
+
+    // 7. DEEP MERGE FOR PERMISSION COMPARISON
+    const mergedContentForCheck = deepMerge(existingContent, content);
+
+    mergedContentForCheck.services = preparedServices;
+    mergedContentForCheck.destinations = preparedDestinations;
+
+    const incomingGallery = content.gallery || {};
+    const oldGallery = existingContent.gallery || {};
+
+    mergedContentForCheck.gallery = {
+      photos: Array.isArray(incomingGallery.photos)
+        ? incomingGallery.photos
+        : oldGallery.photos || [],
+
+      videos: Array.isArray(incomingGallery.videos)
+        ? incomingGallery.videos
+        : oldGallery.videos || [],
+    };
+
+    // SEO comparison
+    const mergedSeoForCheck = {
+      ...existingSeo,
+      ...seo,
+    };
+
+    const contentChanged =
+      !existingWebsite ||
+      isDifferent(existingContent, mergedContentForCheck) ||
+      isDifferent(existingSeo, mergedSeoForCheck) ||
+      hasNewHeroImage ||
+      hasNewSecondaryImage ||
+      hasNewPhotos ||
+      hasNewVideos ||
+      hasNewOgImage ||
+      hasNewServiceImages ||
+      hasNewDestinationImages ||
+      hasNewProfileImage;
+
+    // 8. THEME CHANGES
+    const templateChanged = existingWebsite
+      ? String(existingWebsite.templateId) !== String(template._id)
+      : false;
+
+    const themeChanged = !existingWebsite
+      ? Object.keys(customTheme).length > 0
+      : templateChanged
+        ? Object.keys(customTheme).length > 0
+        : isDifferent(existingTheme, customTheme);
+
+    // 9. PAID USER PERMISSION CHECKS
+    if (isPaid) {
+      const features = existingWebsite.plan?.features || {};
+
+      if (templateChanged && !features.canChangeTemplate) {
+        return res.status(403).json({
+          success: false,
+          message: "Your current plan does not allow template changes.",
+          restriction: "canChangeTemplate",
+        });
+      }
+
+      if (themeChanged && !features.canCustomizeTheme) {
+        return res.status(403).json({
+          success: false,
+          message: "Your current plan does not allow theme customization.",
+          restriction: "canCustomizeTheme",
+        });
+      }
+
+      if (contentChanged && !features.canEditContent) {
+        return res.status(403).json({
+          success: false,
+          message: "Your current plan does not allow content editing.",
+          restriction: "canEditContent",
+        });
+      }
+    }
+
+    // 10. VALIDATE DISPLAY NAME
+    const finalDisplayName =
+      content.displayName !== undefined
+        ? content.displayName
+        : existingContent.displayName;
+
+    if (typeof finalDisplayName !== "string" || !finalDisplayName.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "displayName is required",
+      });
+    }
+
+    // 11. UPLOAD HERO IMAGE
+    if (incomingFiles.heroImage?.[0]) {
+      const result = await uploadFromCloudinary(
+        incomingFiles.heroImage[0].buffer,
+      );
+
+      validateCloudinaryResult(result);
+
+      uploadedFiles.push({
+        public_id: result.public_id,
+        resource_type: "image",
+      });
+
+      content.heroImage = {
+        url: getCloudinaryUrl(result),
+        public_id: result.public_id,
+      };
+    }
+
+    // 12. UPLOAD SECONDARY IMAGE
+    if (incomingFiles.secondaryImage?.[0]) {
+      const result = await uploadFromCloudinary(
+        incomingFiles.secondaryImage[0].buffer,
+      );
+
+      validateCloudinaryResult(result);
+
+      uploadedFiles.push({
+        public_id: result.public_id,
+        resource_type: "image",
+      });
+
+      content.secondaryImage = {
+        url: getCloudinaryUrl(result),
+        public_id: result.public_id,
+      };
+    }
+
+    // Upload profile image
+    if (incomingFiles.profileImage?.[0]) {
+      const result = await uploadFromCloudinary(
+        incomingFiles.profileImage[0].buffer,
+      );
+
+      validateCloudinaryResult(result);
+
+      uploadedFiles.push({
+        public_id: result.public_id,
+        resource_type: "image",
+      });
+
+      content.profileImage = {
+        url: getCloudinaryUrl(result),
+        public_id: result.public_id,
+      };
+    }
+
+    // 13. UPLOAD GALLERY PHOTOS
+    const photoResults = [];
+
+    for (const file of incomingFiles.galleryPhotos || []) {
+      const result = await uploadImageCloudinary(file, "gallery/images");
+
+      validateCloudinaryResult(result);
+
+      uploadedFiles.push({
+        public_id: result.public_id,
+        resource_type: "image",
+      });
+
+      photoResults.push({
+        url: getCloudinaryUrl(result),
+        public_id: result.public_id,
+        caption: "",
+      });
+    }
+
+    // 14. UPLOAD GALLERY VIDEOS
+    const videoResults = [];
+
+    for (const file of incomingFiles.galleryVideos || []) {
+      const result = await uploadVideoCloudinary(file, "gallery/videos");
+
+      validateCloudinaryResult(result);
+
+      uploadedFiles.push({
+        public_id: result.public_id,
+        resource_type: "video",
+      });
+
+      videoResults.push({
+        url: getCloudinaryUrl(result),
+        public_id: result.public_id,
+        thumbnail: "",
+        caption: "",
+      });
+    }
+
+    // 15. UPLOAD SEO OG IMAGE
+    if (incomingFiles.ogImage?.[0]) {
+      const result = await uploadFromCloudinary(
+        incomingFiles.ogImage[0].buffer,
+      );
+
+      validateCloudinaryResult(result);
+
+      uploadedFiles.push({
+        public_id: result.public_id,
+        resource_type: "image",
+      });
+
+      seo.ogImage = {
+        url: getCloudinaryUrl(result),
+        public_id: result.public_id,
+      };
+    }
+
+    // 16. UPLOAD SERVICE IMAGES
+    for (let i = 0; i < serviceFiles.length; i++) {
+      const file = serviceFiles[i];
+      const itemId = String(serviceImageMap[i]);
+
+      const service = preparedServices.find(
+        (item) => String(item.id) === itemId,
+      );
+
+      if (!service) {
+        throw new Error(
+          `Service not found for uploaded image. Item ID: ${itemId}`,
+        );
+      }
+
+      const result = await uploadImageCloudinary(file, "website/services");
+
+      validateCloudinaryResult(result);
+
+      uploadedFiles.push({
+        public_id: result.public_id,
+        resource_type: "image",
+      });
+
+      // New image replaces the old image.
+      service.image = {
+        url: getCloudinaryUrl(result),
+        public_id: result.public_id,
+      };
+    }
+
+    // 17. UPLOAD DESTINATION IMAGES
+    for (let i = 0; i < destinationFiles.length; i++) {
+      const file = destinationFiles[i];
+      const itemId = String(destinationImageMap[i]);
+
+      const destination = preparedDestinations.find(
+        (item) => String(item.id) === itemId,
+      );
+
+      if (!destination) {
+        throw new Error(
+          `Destination not found for uploaded image. Item ID: ${itemId}`,
+        );
+      }
+
+      const result = await uploadImageCloudinary(file, "website/destinations");
+
+      validateCloudinaryResult(result);
+
+      uploadedFiles.push({
+        public_id: result.public_id,
+        resource_type: "image",
+      });
+
+      destination.image = {
+        url: getCloudinaryUrl(result),
+        public_id: result.public_id,
+      };
+    }
+
+    // 18. MERGE GALLERY
+    // Existing gallery behavior is preserved:
+    // incoming items + newly uploaded files.
+    const finalGallery = {
+      photos: [
+        ...(Array.isArray(incomingGallery.photos)
+          ? incomingGallery.photos
+          : oldGallery.photos || []),
+        ...photoResults,
+      ],
+
+      videos: [
+        ...(Array.isArray(incomingGallery.videos)
+          ? incomingGallery.videos
+          : oldGallery.videos || []),
+        ...videoResults,
+      ],
+    };
+
+    // 19. MERGE CONTENT
+    const mergedContent = deepMerge(existingContent, content);
+
+    mergedContent.displayName = finalDisplayName.trim();
+    mergedContent.gallery = finalGallery;
+
+    // Save service and destination arrays with their image objects.
+    mergedContent.services = preparedServices;
+    mergedContent.destinations = preparedDestinations;
+
+    // Normalize hero/secondary images to match schema.
+    mergedContent.heroImage = normalizeImage(mergedContent.heroImage);
+
+    mergedContent.secondaryImage = normalizeImage(mergedContent.secondaryImage);
+
+    // 20. MERGE SEO
+    const incomingOgImage =
+      seo.ogImage !== undefined ? seo.ogImage : existingSeo.ogImage;
+
+    const mergedSeo = {
+      metaTitle:
+        seo.metaTitle !== undefined
+          ? seo.metaTitle
+          : existingSeo.metaTitle || "",
+
+      metaDescription:
+        seo.metaDescription !== undefined
+          ? seo.metaDescription
+          : existingSeo.metaDescription || "",
+
+      ogImage: normalizeImage(incomingOgImage),
+    };
+
+    // 21. SAVE CUSTOM THEME OVERRIDES
+    const savedCustomTheme = customTheme;
+
+    // 22. DETERMINE NEXT STEP
+    const nextStep = existingWebsite
+      ? isPaid
+        ? existingWebsite.currentStep || 5
+        : 4
+      : 4;
+
+    // 23. IDENTIFY OLD SERVICE/DESTINATION IMAGES TO DELETE
+    // Deletion happens only after successful DB save.
+    const oldImagesToDelete = [];
+
+    const collectOldImagesToDelete = (oldItems, newItems) => {
+      for (const oldItem of oldItems) {
+        const oldPublicId = normalizeImage(oldItem.image).public_id;
+
+        if (!oldPublicId) continue;
+
+        const newItem = newItems.find(
+          (item) => String(item.id) === String(oldItem.id),
+        );
+
+        // Item removed
+        if (!newItem) {
+          oldImagesToDelete.push(oldPublicId);
+          continue;
+        }
+
+        const newPublicId = normalizeImage(newItem.image).public_id;
+
+        // Image removed or replaced
+        if (oldPublicId !== newPublicId) {
+          oldImagesToDelete.push(oldPublicId);
+        }
+      }
+    };
+
+    collectOldImagesToDelete(oldServices, mergedContent.services);
+
+    collectOldImagesToDelete(oldDestinations, mergedContent.destinations);
+
+    // 24. SAVE DATABASE
+    let website;
+
+    if (existingWebsite) {
+      // Update existing draft - NO UPSERT
+      website = await EscortWebsiteModel.findOneAndUpdate(
+        {
+          _id: existingWebsite._id,
+          userId,
+          status: "draft",
+        },
+        {
+          $set: {
+            templateId: template._id,
+            templateCode: template.templateCode,
+            layoutKey: template.layoutKey || "layout_1",
+            customTheme: savedCustomTheme,
+            content: mergedContent,
+            seo: mergedSeo,
+            currentStep: nextStep,
+          },
+        },
+        {
+          new: true,
+          runValidators: true,
+        },
+      );
+
+      if (!website) {
+        throw new Error(
+          "Draft could not be updated. Please refresh and try again.",
+        );
+      }
+    } else {
+      // First-time website creation
+      website = await EscortWebsiteModel.create({
+        userId,
+        templateId: template._id,
+        templateCode: template.templateCode,
+        layoutKey: template.layoutKey || "layout_1",
+        customTheme: savedCustomTheme,
+        content: mergedContent,
+        seo: mergedSeo,
+        status: "draft",
+        currentStep: 4,
+      });
+    }
+
+    // 25. DELETE OLD CLOUDINARY SERVICE/DESTINATION IMAGES
+    // This runs only after the DB save succeeds.
+    // A Cloudinary deletion failure will not undo the saved website.
+    const uniqueOldImages = [...new Set(oldImagesToDelete)];
+
+    if (uniqueOldImages.length > 0) {
+      const deletionResults = await Promise.allSettled(
+        uniqueOldImages.map((publicId) =>
+          cloudinary.uploader.destroy(publicId, {
+            resource_type: "image",
+          }),
+        ),
+      );
+
+      deletionResults.forEach((result, index) => {
+        if (result.status === "rejected") {
+          console.error(
+            "Old Cloudinary image deletion failed:",
+            uniqueOldImages[index],
+            result.reason,
+          );
+        }
+      });
+    }
+
+    const oldProfileImageId = existingContent.profileImage?.public_id;
+    const newProfileImageId = content.profileImage?.public_id;
+
+    if (
+      oldProfileImageId &&
+      newProfileImageId &&
+      oldProfileImageId !== newProfileImageId
+    ) {
+      await cloudinary.uploader.destroy(oldProfileImageId, {
+        resource_type: "image",
+      });
+    }
+
+    // 26. SUCCESS RESPONSE
+    return res.status(200).json({
+      success: true,
+      message: existingWebsite
+        ? "Draft website updated successfully"
+        : "Website draft created successfully",
+
+      data: {
+        websiteId: website._id,
+        currentStep: website.currentStep,
+        status: website.status,
+        paymentStatus: website.payment?.status,
+        website,
+      },
+    });
+  } catch (error) {
+    console.error("saveStep3Content error:", error);
+
+    // Cleanup newly uploaded Cloudinary files
+    // Old existing images are never deleted here.
+    if (uploadedFiles.length > 0) {
+      await cleanupUploads(uploadedFiles);
+    }
+
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        canCreate: false,
+        message:
+          "A website already exists for this account. Please update your existing website.",
+      });
+    }
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to save website content",
+      error: process.env.NODE_ENV === "development" ? error.message : undefined,
+    });
+  }
+};
+
+// Get My Website
+export const getMyWebsite = async (req, res) => {
+  try {
+    const userId = req.user?._id || req.user?.id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized user",
+      });
+    }
+
+    const website = await EscortWebsiteModel.findOne({ userId })
+      .populate("templateId")
+      .lean();
+
+    if (!website) {
+      return res.status(200).json({
+        success: true,
+        hasWebsite: false,
+        canCreate: true,
+        websiteType: null,
+        data: null,
+      });
+    }
+
+    const websiteStatus = website.status;
+    const paymentStatus = website.payment?.status || "pending";
+
+    let resumeStep = website.currentStep || 3;
+
+    let websiteType;
+    let nextAction;
+    let message;
+
+    // Published Website
+    if (websiteStatus === "published") {
+      websiteType = "published";
+      nextAction = "Manage Website";
+      message = "Your website is published.";
+    } else {
+      // Draft Website
+      websiteType = "draft";
+
+      if (paymentStatus === "failed" || paymentStatus === "expired") {
+        resumeStep = 4;
+        nextAction = "Retry Payment";
+        message = "Your previous payment failed or expired. Please retry.";
+      } else if (paymentStatus === "pending") {
+        resumeStep = 4;
+        nextAction = "Continue Payment";
+        message = "Your payment is pending.";
+      } else if (paymentStatus === "paid") {
+        nextAction =
+          resumeStep === 5 ? "Continue to Preview" : "Continue Website Setup";
+
+        message = "Payment successful. Complete your website setup.";
+      } else {
+        nextAction = "Continue Website Setup";
+        message = "Your website is saved as a draft.";
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      hasWebsite: true,
+      canCreate: false,
+      websiteType,
+
+      data: {
+        website,
+        websiteId: website._id,
+        status: websiteStatus,
+        paymentStatus,
+        currentStep: website.currentStep,
+        resumeStep,
+        nextAction,
+        message,
+      },
+    });
+  } catch (error) {
+    console.error("getMyWebsite error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch your website",
+      error: error.message,
+    });
+  }
 };
 
 // fetch escort details
@@ -221,524 +1091,3 @@ export async function getEscortDetails(req, res) {
     });
   }
 }
-
-// Save Step 3 Content - Create or Update Draft
-export const saveStep3Content = async (req, res) => {
-  const uploadedFiles = [];
-
-  try {
-    // 1. Auth
-    const userId = req.user?._id || req.user?.id;
-
-    if (!userId) {
-      return res.status(401).json({
-        success: false,
-        message: "Unauthorized user",
-      });
-    }
-
-    // 2. Parse multipart data
-    let content;
-    let customTheme;
-    let seo;
-
-    try {
-      content = parseJSON(req.body.content, {});
-      customTheme = parseJSON(req.body.customTheme, {});
-      seo = parseJSON(req.body.seo, {});
-    } catch {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid JSON data",
-      });
-    }
-
-    const { templateId, websiteId } = req.body;
-
-    if (!mongoose.Types.ObjectId.isValid(templateId)) {
-      return res.status(400).json({
-        success: false,
-        message: "Valid templateId is required",
-      });
-    }
-
-    if (!isValidObject(content)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid website content",
-      });
-    }
-
-    if (!isValidObject(customTheme)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid customTheme",
-      });
-    }
-
-    if (!isValidObject(seo)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid SEO data",
-      });
-    }
-
-    // 3. Find existing website
-    const existingWebsite = await EscortWebsiteModel.findOne({
-      userId,
-    }).lean();
-
-    if (existingWebsite && !websiteId) {
-      return res.status(409).json({
-        success: false,
-        canCreate: false,
-        message:
-          "You already have a website. Please update your existing draft.",
-        data: {
-          websiteId: existingWebsite._id,
-          status: existingWebsite.status,
-        },
-      });
-    }
-
-    // Existing website update
-    if (existingWebsite && websiteId) {
-      if (String(existingWebsite._id) !== String(websiteId)) {
-        return res.status(403).json({
-          success: false,
-          message: "Invalid website ID",
-        });
-      }
-
-      if (existingWebsite.status !== "draft") {
-        return res.status(409).json({
-          success: false,
-          message: "Only draft websites can be updated here.",
-        });
-      }
-    }
-
-    if (!existingWebsite && websiteId) {
-      return res.status(404).json({
-        success: false,
-        message: "Website not found",
-      });
-    }
-
-    // 4. Verify selected template
-    const template = await WebsiteTemplateModel.findOne({
-      _id: templateId,
-      isActive: true,
-    }).lean();
-
-    if (!template) {
-      return res.status(404).json({
-        success: false,
-        message: "Selected template not found or inactive",
-      });
-    }
-
-    const existingContent = existingWebsite?.content || {};
-    const existingTheme = existingWebsite?.customTheme || {};
-    const existingSeo = existingWebsite?.seo || {};
-
-    const isPaid = existingWebsite?.payment?.status === "paid";
-
-    // 5. Check what user is changing
-    const templateChanged = existingWebsite
-      ? String(existingWebsite.templateId) !== String(template._id)
-      : false;
-
-    const incomingFiles = req.files || {};
-
-    const hasNewHeroImage = Boolean(incomingFiles.heroImage?.length);
-    const hasNewSecondaryImage = Boolean(incomingFiles.secondaryImage?.length);
-    const hasNewPhotos = Boolean(incomingFiles.galleryPhotos?.length);
-    const hasNewVideos = Boolean(incomingFiles.galleryVideos?.length);
-    const hasNewOgImage = Boolean(incomingFiles.ogImage?.length);
-
-    // Deep merge content for permission comparison
-    const mergedContentForCheck = deepMerge(existingContent, content);
-
-    const incomingGallery = content.gallery || {};
-    const oldGallery = existingContent.gallery || {};
-
-    mergedContentForCheck.gallery = {
-      photos: Array.isArray(incomingGallery.photos)
-        ? incomingGallery.photos
-        : oldGallery.photos || [],
-
-      videos: Array.isArray(incomingGallery.videos)
-        ? incomingGallery.videos
-        : oldGallery.videos || [],
-    };
-
-    // SEO comparison
-    const mergedSeoForCheck = {
-      ...existingSeo,
-      ...seo,
-    };
-
-    const contentChanged =
-      !existingWebsite ||
-      isDifferent(existingContent, mergedContentForCheck) ||
-      isDifferent(existingSeo, mergedSeoForCheck) ||
-      hasNewHeroImage ||
-      hasNewSecondaryImage ||
-      hasNewPhotos ||
-      hasNewVideos ||
-      hasNewOgImage;
-
-    // Theme changes
-    const themeChanged = !existingWebsite
-      ? Object.keys(customTheme).length > 0
-      : templateChanged
-        ? Object.keys(customTheme).length > 0
-        : isDifferent(existingTheme, customTheme);
-
-    // 6. Paid user permission checks
-    if (isPaid) {
-      const features = existingWebsite.plan?.features || {};
-
-      if (templateChanged && !features.canChangeTemplate) {
-        return res.status(403).json({
-          success: false,
-          message: "Your current plan does not allow template changes.",
-          restriction: "canChangeTemplate",
-        });
-      }
-
-      if (themeChanged && !features.canCustomizeTheme) {
-        return res.status(403).json({
-          success: false,
-          message: "Your current plan does not allow theme customization.",
-          restriction: "canCustomizeTheme",
-        });
-      }
-
-      if (contentChanged && !features.canEditContent) {
-        return res.status(403).json({
-          success: false,
-          message: "Your current plan does not allow content editing.",
-          restriction: "canEditContent",
-        });
-      }
-    }
-
-    // 7. Validate final displayName
-    const finalDisplayName =
-      content.displayName !== undefined
-        ? content.displayName
-        : existingContent.displayName;
-
-    if (typeof finalDisplayName !== "string" || !finalDisplayName.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "displayName is required",
-      });
-    }
-
-    // 8. Upload hero image
-    if (incomingFiles.heroImage?.[0]) {
-      const result = await uploadFromCloudinary(
-        incomingFiles.heroImage[0].buffer,
-      );
-
-      uploadedFiles.push({
-        public_id: result.public_id,
-        resource_type: "image",
-      });
-
-      content.heroImage = result.url;
-    }
-
-    // 9. Upload secondary image
-    if (incomingFiles.secondaryImage?.[0]) {
-      const result = await uploadFromCloudinary(
-        incomingFiles.secondaryImage[0].buffer,
-      );
-
-      uploadedFiles.push({
-        public_id: result.public_id,
-        resource_type: "image",
-      });
-
-      content.secondaryImage = result.url;
-    }
-
-    // 10. Upload gallery photos
-    const photoResults = [];
-
-    for (const file of incomingFiles.galleryPhotos || []) {
-      const result = await uploadImageCloudinary(file, "gallery/images");
-
-      uploadedFiles.push({
-        public_id: result.public_id,
-        resource_type: "image",
-      });
-
-      photoResults.push({
-        url: result.secure_url,
-        caption: "",
-      });
-    }
-
-    // 11. Upload gallery videos
-    const videoResults = [];
-
-    for (const file of incomingFiles.galleryVideos || []) {
-      const result = await uploadVideoCloudinary(file, "gallery/videos");
-
-      uploadedFiles.push({
-        public_id: result.public_id,
-        resource_type: "video",
-      });
-
-      videoResults.push({
-        url: result.secure_url,
-        thumbnail: "",
-        caption: "",
-      });
-    }
-
-    // 12. Upload SEO OG image
-    if (incomingFiles.ogImage?.[0]) {
-      const result = await uploadFromCloudinary(
-        incomingFiles.ogImage[0].buffer,
-      );
-
-      uploadedFiles.push({
-        public_id: result.public_id,
-        resource_type: "image",
-      });
-
-      seo.ogImage = result.url;
-    }
-
-    // 13. Merge gallery
-    const finalGallery = {
-      photos: [
-        ...(Array.isArray(incomingGallery.photos)
-          ? incomingGallery.photos
-          : oldGallery.photos || []),
-        ...photoResults,
-      ],
-
-      videos: [
-        ...(Array.isArray(incomingGallery.videos)
-          ? incomingGallery.videos
-          : oldGallery.videos || []),
-        ...videoResults,
-      ],
-    };
-
-    // 14. Deep merge content
-    const mergedContent = deepMerge(existingContent, content);
-
-    mergedContent.displayName = finalDisplayName.trim();
-    mergedContent.gallery = finalGallery;
-
-    // 15. Merge SEO
-    // Keep existing values when a field is omitted.
-    // New OG image replaces the old URL only when uploaded/sent.
-    const mergedSeo = {
-      metaTitle:
-        seo.metaTitle !== undefined
-          ? seo.metaTitle
-          : existingSeo.metaTitle || "",
-
-      metaDescription:
-        seo.metaDescription !== undefined
-          ? seo.metaDescription
-          : existingSeo.metaDescription || "",
-
-      ogImage:
-        seo.ogImage !== undefined ? seo.ogImage : existingSeo.ogImage || "",
-    };
-
-    // 16. Save custom theme overrides completely
-    const savedCustomTheme = customTheme;
-
-    // 17. Determine next step
-    const nextStep = existingWebsite
-      ? isPaid
-        ? existingWebsite.currentStep || 5
-        : 4
-      : 4;
-
-    let website;
-
-    // 18. Update existing draft - NO UPSERT
-    if (existingWebsite) {
-      website = await EscortWebsiteModel.findOneAndUpdate(
-        {
-          _id: existingWebsite._id,
-          userId,
-          status: "draft",
-        },
-        {
-          $set: {
-            templateId: template._id,
-            templateCode: template.templateCode,
-            layoutKey: template.layoutKey || "layout_1",
-            customTheme: savedCustomTheme,
-            content: mergedContent,
-            seo: mergedSeo,
-            currentStep: nextStep,
-          },
-        },
-        {
-          new: true,
-          runValidators: true,
-        },
-      );
-
-      if (!website) {
-        throw new Error(
-          "Draft could not be updated. Please refresh and try again.",
-        );
-      }
-    } else {
-      // 19. First-time website creation
-      website = await EscortWebsiteModel.create({
-        userId,
-        templateId: template._id,
-        templateCode: template.templateCode,
-        layoutKey: template.layoutKey || "layout_1",
-        customTheme: savedCustomTheme,
-        content: mergedContent,
-        seo: mergedSeo,
-        status: "draft",
-        currentStep: 4,
-      });
-    }
-
-    return res.status(200).json({
-      success: true,
-      message: existingWebsite
-        ? "Draft website updated successfully"
-        : "Website draft created successfully",
-
-      data: {
-        websiteId: website._id,
-        currentStep: website.currentStep,
-        status: website.status,
-        paymentStatus: website.payment?.status,
-        website,
-      },
-    });
-  } catch (error) {
-    console.error("saveStep3Content error:", error);
-
-    // Cleanup newly uploaded Cloudinary files
-    if (uploadedFiles.length > 0) {
-      await cleanupUploads(uploadedFiles);
-    }
-
-    if (error.code === 11000) {
-      return res.status(409).json({
-        success: false,
-        canCreate: false,
-        message:
-          "A website already exists for this account. Please update your existing website.",
-      });
-    }
-
-    return res.status(500).json({
-      success: false,
-      message: "Failed to save website content",
-      error: process.env.NODE_ENV === "development" ? error.message : undefined,
-    });
-  }
-};
-
-// Get My Website
-export const getMyWebsite = async (req, res) => {
-  try {
-    const userId = req.user?._id || req.user?.id;
-
-    if (!userId) {
-      return res.status(401).json({
-        success: false,
-        message: "Unauthorized user",
-      });
-    }
-
-    const website = await EscortWebsiteModel.findOne({ userId })
-      .populate("templateId")
-      .lean();
-
-    if (!website) {
-      return res.status(200).json({
-        success: true,
-        hasWebsite: false,
-        canCreate: true,
-        websiteType: null,
-        data: null,
-      });
-    }
-
-    const websiteStatus = website.status;
-    const paymentStatus = website.payment?.status || "pending";
-
-    let resumeStep = website.currentStep || 3;
-
-    let websiteType;
-    let nextAction;
-    let message;
-
-    // Published Website
-    if (websiteStatus === "published") {
-      websiteType = "published";
-      nextAction = "Manage Website";
-      message = "Your website is published.";
-    } else {
-      // Draft Website
-      websiteType = "draft";
-
-      if (paymentStatus === "failed" || paymentStatus === "expired") {
-        resumeStep = 4;
-        nextAction = "Retry Payment";
-        message = "Your previous payment failed or expired. Please retry.";
-      } else if (paymentStatus === "pending") {
-        resumeStep = 4;
-        nextAction = "Continue Payment";
-        message = "Your payment is pending.";
-      } else if (paymentStatus === "paid") {
-        nextAction =
-          resumeStep === 5 ? "Continue to Preview" : "Continue Website Setup";
-
-        message = "Payment successful. Complete your website setup.";
-      } else {
-        nextAction = "Continue Website Setup";
-        message = "Your website is saved as a draft.";
-      }
-    }
-
-    return res.status(200).json({
-      success: true,
-      hasWebsite: true,
-      canCreate: false,
-      websiteType,
-
-      data: {
-        website,
-        websiteId: website._id,
-        status: websiteStatus,
-        paymentStatus,
-        currentStep: website.currentStep,
-        resumeStep,
-        nextAction,
-        message,
-      },
-    });
-  } catch (error) {
-    console.error("getMyWebsite error:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: "Failed to fetch your website",
-      error: error.message,
-    });
-  }
-};

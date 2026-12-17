@@ -1761,7 +1761,7 @@ export const oneTimeWeeklyElite = async (req, res) => {
         $set: {
           "weeklyElite.totalWeeklyElite": 1,
           "weeklyElite.weeklyEliteExpiry": new Date(
-            subscriptionStart.getTime() + 4 * 7 * 24 * 60 * 60 * 1000,
+            subscriptionStart.getTime() + 3 * 4 * 7 * 24 * 60 * 60 * 1000,
           ),
         },
       },

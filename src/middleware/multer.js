@@ -17,7 +17,7 @@ const upload = multer({
     },
     limits: {
         // Use field-level size check in controller for different limits
-        fileSize: 15 * 1024 * 1024, // max 10MB per file
+        fileSize: 15 * 1024 * 1024, // max 15MB per file
     },
 });
 

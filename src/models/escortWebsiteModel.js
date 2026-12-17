@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 const photoItemSchema = new mongoose.Schema(
   {
     url: { type: String, required: true, trim: true },
+    public_id: { type: String, default: "", trim: true },
     caption: { type: String, default: "", trim: true },
   },
   { _id: false },
@@ -11,6 +12,7 @@ const photoItemSchema = new mongoose.Schema(
 const videoItemSchema = new mongoose.Schema(
   {
     url: { type: String, required: true, trim: true },
+    public_id: { type: String, default: "", trim: true },
     thumbnail: { type: String, default: "", trim: true },
     caption: { type: String, default: "", trim: true },
   },
@@ -19,17 +21,20 @@ const videoItemSchema = new mongoose.Schema(
 
 const serviceItemSchema = new mongoose.Schema(
   {
-    id: { type: Number },
+    id: { type: String, required: true },
     title: { type: String, required: true, trim: true },
     description: { type: String, default: "", trim: true },
-    image: { type: String, default: "", trim: true },
+    image: {
+      url: { type: String, default: "", trim: true },
+      public_id: { type: String, default: "", trim: true },
+    },
   },
   { _id: false },
 );
 
 const rateItemSchema = new mongoose.Schema(
   {
-    id: { type: Number },
+    id: { type: String, required: true },
     duration: { type: String, required: true, trim: true },
     durationSubtext: { type: String, default: "", trim: true },
     price: { type: String, required: true, trim: true },
@@ -40,7 +45,7 @@ const rateItemSchema = new mongoose.Schema(
 
 const packageItemSchema = new mongoose.Schema(
   {
-    id: { type: Number },
+    id: { type: String, required: true },
     title: { type: String, required: true, trim: true },
     description: { type: String, default: "", trim: true },
     price: { type: String, required: true, trim: true },
@@ -52,7 +57,7 @@ const packageItemSchema = new mongoose.Schema(
 
 const addOnItemSchema = new mongoose.Schema(
   {
-    id: { type: Number },
+    id: { type: String, required: true },
     title: { type: String, required: true, trim: true },
     price: { type: String, required: true, trim: true },
     icon: { type: String, default: "heart", trim: true },
@@ -62,7 +67,7 @@ const addOnItemSchema = new mongoose.Schema(
 
 const contactOptionSchema = new mongoose.Schema(
   {
-    id: { type: Number },
+    id: { type: String, required: true },
     icon: { type: String, default: "message", trim: true },
     title: { type: String, required: true, trim: true },
     subtitle: { type: String, default: "", trim: true },
@@ -74,7 +79,7 @@ const contactOptionSchema = new mongoose.Schema(
 
 const upcomingTravelSchema = new mongoose.Schema(
   {
-    id: { type: Number },
+    id: { type: String, required: true },
     city: { type: String, required: true, trim: true },
     dates: { type: String, required: true, trim: true },
     buttonLabel: { type: String, default: "Book in This City", trim: true },
@@ -84,16 +89,19 @@ const upcomingTravelSchema = new mongoose.Schema(
 
 const destinationSchema = new mongoose.Schema(
   {
-    id: { type: Number },
+    id: { type: String, required: true },
     name: { type: String, required: true, trim: true },
-    image: { type: String, default: "", trim: true },
+    image: {
+      url: { type: String, default: "", trim: true },
+      public_id: { type: String, default: "", trim: true },
+    },
   },
   { _id: false },
 );
 
 const availabilitySchema = new mongoose.Schema(
   {
-    id: { type: Number },
+    id: { type: String, required: true },
     icon: { type: String, default: "calendar", trim: true },
     title: { type: String, required: true, trim: true },
     value: { type: String, required: true, trim: true },
@@ -159,9 +167,18 @@ const escortWebsiteSchema = new mongoose.Schema(
       country: { type: String, default: "", trim: true },
       location: { type: String, default: "", trim: true },
 
-      heroImage: { type: String, default: "", trim: true },
-      secondaryImage: { type: String, default: "", trim: true },
-
+      heroImage: {
+        url: { type: String, default: "", trim: true },
+        public_id: { type: String, default: "", trim: true },
+      },
+      secondaryImage: {
+        url: { type: String, default: "", trim: true },
+        public_id: { type: String, default: "", trim: true },
+      },
+      profileImage: {
+        url: { type: String, default: "", trim: true },
+        public_id: { type: String, default: "", trim: true },
+      },
       shortAbout: { type: String, default: "", trim: true },
       about: { type: String, default: "", trim: true },
 
@@ -327,7 +344,10 @@ const escortWebsiteSchema = new mongoose.Schema(
     seo: {
       metaTitle: { type: String, default: "", trim: true },
       metaDescription: { type: String, default: "", trim: true },
-      ogImage: { type: String, default: "", trim: true },
+      ogImage: {
+        url: { type: String, default: "", trim: true },
+        public_id: { type: String, default: "", trim: true },
+      },
     },
 
     // 6. Lifecycle & Wizard Progress
