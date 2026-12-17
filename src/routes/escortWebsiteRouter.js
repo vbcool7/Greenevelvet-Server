@@ -23,6 +23,7 @@ erscortWebsiteRouter.post(
     { name: "heroImage", maxCount: 1 },
     { name: "secondaryImage", maxCount: 1 },
     { name: "profileImage", maxCount: 1 },
+    { name: "logoImage", maxCount: 1 },
     { name: "galleryPhotos", maxCount: 15 },
     { name: "galleryVideos", maxCount: 6 },
     { name: "ogImage", maxCount: 1 },

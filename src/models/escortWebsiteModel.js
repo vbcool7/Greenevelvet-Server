@@ -167,6 +167,10 @@ const escortWebsiteSchema = new mongoose.Schema(
       country: { type: String, default: "", trim: true },
       location: { type: String, default: "", trim: true },
 
+      logoImage: {
+        url: { type: String, default: "", trim: true },
+        public_id: { type: String, default: "", trim: true },
+      },
       heroImage: {
         url: { type: String, default: "", trim: true },
         public_id: { type: String, default: "", trim: true },

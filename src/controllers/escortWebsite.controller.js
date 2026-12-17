@@ -304,6 +304,7 @@ export const saveStep3Content = async (req, res) => {
     const hasNewServiceImages = Boolean(serviceFiles.length);
     const hasNewDestinationImages = Boolean(destinationFiles.length);
     const hasNewProfileImage = Boolean(incomingFiles.profileImage?.length);
+    const hasNewLogoImage = Boolean(incomingFiles.logoImage?.length);
 
     // 6. PREPARE CONTENT ARRAYS
     // If arrays are not sent, preserve existing items.
@@ -401,7 +402,8 @@ export const saveStep3Content = async (req, res) => {
       hasNewOgImage ||
       hasNewServiceImages ||
       hasNewDestinationImages ||
-      hasNewProfileImage;
+      hasNewProfileImage ||
+      hasNewLogoImage;
 
     // 8. THEME CHANGES
     const templateChanged = existingWebsite
@@ -508,6 +510,25 @@ export const saveStep3Content = async (req, res) => {
       });
 
       content.profileImage = {
+        url: getCloudinaryUrl(result),
+        public_id: result.public_id,
+      };
+    }
+
+    // Upload logo image
+    if (incomingFiles.logoImage?.[0]) {
+      const result = await uploadFromCloudinary(
+        incomingFiles.logoImage[0].buffer,
+      );
+
+      validateCloudinaryResult(result);
+
+      uploadedFiles.push({
+        public_id: result.public_id,
+        resource_type: "image",
+      });
+
+      content.logoImage = {
         url: getCloudinaryUrl(result),
         public_id: result.public_id,
       };
@@ -665,8 +686,9 @@ export const saveStep3Content = async (req, res) => {
 
     // Normalize hero/secondary images to match schema.
     mergedContent.heroImage = normalizeImage(mergedContent.heroImage);
-
     mergedContent.secondaryImage = normalizeImage(mergedContent.secondaryImage);
+    mergedContent.profileImage = normalizeImage(mergedContent.profileImage);
+    mergedContent.logoImage = normalizeImage(mergedContent.logoImage);
 
     // 20. MERGE SEO
     const incomingOgImage =
@@ -802,16 +824,43 @@ export const saveStep3Content = async (req, res) => {
       });
     }
 
-    const oldProfileImageId = existingContent.profileImage?.public_id;
-    const newProfileImageId = content.profileImage?.public_id;
+    // Delete old profile/logo images only after successful DB save.
+    const oldSingleImages = [
+      {
+        oldId: normalizeImage(existingContent.profileImage).public_id,
+        newId: normalizeImage(mergedContent.profileImage).public_id,
+      },
+      {
+        oldId: normalizeImage(existingContent.logoImage).public_id,
+        newId: normalizeImage(mergedContent.logoImage).public_id,
+      },
+    ];
 
-    if (
-      oldProfileImageId &&
-      newProfileImageId &&
-      oldProfileImageId !== newProfileImageId
-    ) {
-      await cloudinary.uploader.destroy(oldProfileImageId, {
-        resource_type: "image",
+    const imagesToDelete = [
+      ...new Set(
+        oldSingleImages
+          .filter(({ oldId, newId }) => oldId && oldId !== newId)
+          .map(({ oldId }) => oldId),
+      ),
+    ];
+
+    if (imagesToDelete.length > 0) {
+      const results = await Promise.allSettled(
+        imagesToDelete.map((publicId) =>
+          cloudinary.uploader.destroy(publicId, {
+            resource_type: "image",
+          }),
+        ),
+      );
+
+      results.forEach((result, index) => {
+        if (result.status === "rejected") {
+          console.error(
+            "Old profile/logo image deletion failed:",
+            imagesToDelete[index],
+            result.reason,
+          );
+        }
       });
     }
 
@@ -1042,11 +1091,13 @@ export async function getEscortDetails(req, res) {
       shortAbout: escort.highlights || "",
       about: escort.about || "",
 
-      // Avatar goes into secondaryImage.
-      secondaryImage: escort.avatar?.url || "",
+      // Avatar goes into profileImage.
+      profileImage: escort.avatar?.url || "",
 
-      // Hero image will be uploaded by the escort.
+      // Hero, logo, and secondary image will be uploaded by the escort.
       heroImage: "",
+      secondaryImage: "",
+      logoImage: "",
 
       age: escort.age ?? "",
       Gender: escort.gender || "",
