@@ -286,9 +286,12 @@ export const getSelectExtraPlan = async (request, response) => {
 export const createExtraPlanTransaction = async (request, response) => {
   let transaction = null;
 
+  console.log("REQUEST BODY:", request.body);
+  console.log("CONTENT TYPE:", request.headers["content-type"]);
+
   try {
     const userId = request?.user?._id;
-    const { planId } = request?.body;
+    const { planId } = request?.body || {};
 
     const idempotencyKey = request.headers["idempotency-key"];
 
@@ -885,11 +888,7 @@ const sortObjectDeep = (obj) => {
 const verifyNowPaymentsSignature = (rawBody, signature) => {
   const secret = process.env.NOWPAYMENTS_IPN_SECRET;
 
-  if (
-    !secret ||
-    !signature ||
-    !Buffer.isBuffer(rawBody)
-  ) {
+  if (!secret || !signature || !Buffer.isBuffer(rawBody)) {
     return false;
   }
 
@@ -906,10 +905,7 @@ const verifyNowPaymentsSignature = (rawBody, signature) => {
     const received = Buffer.from(signature.trim(), "hex");
     const expected = Buffer.from(expectedSignature, "hex");
 
-    if (
-      received.length !== expected.length ||
-      received.length !== 64
-    ) {
+    if (received.length !== expected.length || received.length !== 64) {
       return false;
     }
 
@@ -972,10 +968,7 @@ export const extranowPaymentsWebhook = async (request, response) => {
       return response.status(400).send("Missing order_id or payment_status");
     }
 
-    if (
-      typeof order_id !== "string" ||
-      !order_id.startsWith("EXTRA_")
-    ) {
+    if (typeof order_id !== "string" || !order_id.startsWith("EXTRA_")) {
       return response.status(400).send("Invalid extra plan order");
     }
 
@@ -1001,10 +994,9 @@ export const extranowPaymentsWebhook = async (request, response) => {
     // Find existing transaction by exact orderId
     // -----------------------------------------
 
-    const existingPayment =
-      await ExtraPlanSubscriptionModel.findOne({
-        orderId: order_id,
-      });
+    const existingPayment = await ExtraPlanSubscriptionModel.findOne({
+      orderId: order_id,
+    });
 
     if (!existingPayment) {
       console.log("Extra payment transaction not found:", order_id);
@@ -1034,8 +1026,7 @@ export const extranowPaymentsWebhook = async (request, response) => {
 
     const amountMismatch =
       price_amount !== undefined &&
-      Number(price_amount) !==
-        Number(existingPayment.planPriceAtPurchase);
+      Number(price_amount) !== Number(existingPayment.planPriceAtPurchase);
 
     const currencyMismatch =
       price_currency !== undefined &&
@@ -1049,21 +1040,13 @@ export const extranowPaymentsWebhook = async (request, response) => {
           $set: {
             status: "wrong_amount",
             isActive: false,
-            ...(invoice_id
-              ? { nowPaymentInvoiceId: String(invoice_id) }
-              : {}),
-            ...(payment_id
-              ? { paymentId: String(payment_id) }
-              : {}),
+            ...(invoice_id ? { nowPaymentInvoiceId: String(invoice_id) } : {}),
+            ...(payment_id ? { paymentId: String(payment_id) } : {}),
             ...(pay_amount !== undefined
               ? { payAmount: String(pay_amount) }
               : {}),
-            ...(pay_currency
-              ? { payCurrency: String(pay_currency) }
-              : {}),
-            ...(purchase_id
-              ? { purchaseId: String(purchase_id) }
-              : {}),
+            ...(pay_currency ? { payCurrency: String(pay_currency) } : {}),
+            ...(purchase_id ? { purchaseId: String(purchase_id) } : {}),
           },
         },
       );
@@ -1153,9 +1136,7 @@ export const extranowPaymentsWebhook = async (request, response) => {
       // Failed / expired / refunded
       // ---------------------------------------
 
-      if (
-        ["failed", "expired", "refunded"].includes(payment_status)
-      ) {
+      if (["failed", "expired", "refunded"].includes(payment_status)) {
         payment.status = payment_status;
         payment.isActive = false;
 
@@ -1225,7 +1206,6 @@ export const extranowPaymentsWebhook = async (request, response) => {
       // ---------------------------------------
       // BOOST PROFILE
       // ---------------------------------------
-
       else if (payment.planType === "boost-profile") {
         payment.totalCredits = slots;
         payment.remainingCredits = slots;
@@ -1243,7 +1223,6 @@ export const extranowPaymentsWebhook = async (request, response) => {
       // ---------------------------------------
       // WEEKLY ELITE - 7 DAYS FROM PAYMENT
       // ---------------------------------------
-
       else if (payment.planType === "weekly-elite") {
         const expiryDate = new Date(now);
         expiryDate.setDate(expiryDate.getDate() + 7);
@@ -1267,7 +1246,6 @@ export const extranowPaymentsWebhook = async (request, response) => {
       // ---------------------------------------
       // MONTHLY ELITE - 30 DAYS FROM PAYMENT
       // ---------------------------------------
-
       else if (payment.planType === "monthly-elite") {
         const expiryDate = new Date(now);
         expiryDate.setDate(expiryDate.getDate() + 30);
@@ -1334,7 +1312,6 @@ export const extranowPaymentsWebhook = async (request, response) => {
     }
   }
 };
-
 
 // Fetch escort's active/usable purchased extra plans
 export const fetchEscortExtraPurchasePlan = async (request, response) => {
