@@ -45,9 +45,6 @@ app.use(
   }),
 );
 
-app.use("/nowpayments", subcribedRouter);
-app.use("/extra", extraRouter);
-
 app.use(
   express.json({
     verify: (req, _res, buf) => {
@@ -56,6 +53,13 @@ app.use(
       ) {
         req.rawBody = buf;
       }
+    },
+    // Skip JSON parsing for extra NOWPayments webhook.
+    type: (req) => {
+      return (
+        !req.originalUrl?.includes("/extra/extra-nowpayments-webhook") &&
+        req.is("application/json")
+      );
     },
   }),
 );
@@ -97,6 +101,8 @@ app.use("/user", loginRouter);
 app.use("/visit", visitRouter);
 app.use("/cms", cmsRouter);
 app.use("/subscription", subscriptionRouter);
+app.use("/nowpayments", subcribedRouter);
+app.use("/extra", extraRouter);
 app.use("/contact", contactRouter);
 app.use("/settings", settingsRouter);
 app.use("/uglymugs", uglymugsRouter);

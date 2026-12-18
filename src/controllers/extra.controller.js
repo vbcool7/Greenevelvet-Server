@@ -293,6 +293,14 @@ export const createExtraPlanTransaction = async (request, response) => {
     const userId = request?.user?._id;
     const { planId } = request?.body || {};
 
+    if (!planId) {
+      return response.status(400).json({
+        message: "PlanId is required",
+        success: false,
+        error: true,
+      });
+    }
+
     const idempotencyKey = request.headers["idempotency-key"];
 
     // -----------------------------------------
