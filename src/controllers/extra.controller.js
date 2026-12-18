@@ -2,12 +2,8 @@ import crypto from "crypto";
 import mongoose from "mongoose";
 import ExtraPlanModel from "../models/extraplanModel.js";
 import EscortModel from "../models/escortModel.js";
-import subcribedModel from "../models/subcribedplanModel.js";
 import axios from "axios";
-import SubscriptionModel from "../models/subscriptionModel.js";
-
 import ExtraPlanSubscriptionModel from "../models/extraPlanSubscriptionModel.js";
-import { response } from "express";
 
 //----------------------------- create plan ----------------------------//
 export const createExtraPlan = async (request, response) => {
@@ -286,54 +282,132 @@ export const getSelectExtraPlan = async (request, response) => {
 };
 
 //-------------------------------- create Extra Plan Transaction -------------------------------------//
+
 export const createExtraPlanTransaction = async (request, response) => {
+  let transaction = null;
+
   try {
     const userId = request?.user?._id;
     const { planId } = request?.body;
+
+    const idempotencyKey = request.headers["idempotency-key"];
 
     // -----------------------------------------
     // Basic validation
     // -----------------------------------------
 
-    if (!userId) {
+    if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
       return response.status(400).json({
-        message: "Id is required",
+        message: "Valid user ID is required.",
         success: false,
         error: true,
       });
     }
 
-    if (!planId) {
+    if (!planId || !mongoose.Types.ObjectId.isValid(planId)) {
       return response.status(400).json({
-        message: "PlanId is required",
+        message: "Valid PlanId is required.",
         success: false,
         error: true,
       });
     }
 
+    if (
+      typeof idempotencyKey !== "string" ||
+      idempotencyKey.trim().length < 10 ||
+      idempotencyKey.trim().length > 200
+    ) {
+      return response.status(400).json({
+        message: "Valid Idempotency-Key header is required.",
+        success: false,
+        error: true,
+      });
+    }
+
+    const normalizedKey = idempotencyKey.trim();
+
     // -----------------------------------------
-    // Find Escort
+    // Check duplicate request
     // -----------------------------------------
 
-    const escort = await EscortModel.findById(userId);
+    const existingAttempt = await ExtraPlanSubscriptionModel.findOne({
+      userId,
+      idempotencyKey: normalizedKey,
+    });
+
+    if (existingAttempt) {
+      // Same key cannot be reused for another plan.
+      if (existingAttempt.planId.toString() !== planId.toString()) {
+        return response.status(409).json({
+          message: "Idempotency key was already used for another plan.",
+          success: false,
+          error: true,
+        });
+      }
+
+      if (
+        existingAttempt.invoiceCreationStatus === "created" &&
+        existingAttempt.invoiceUrl
+      ) {
+        return response.status(200).json({
+          message: "Invoice already created for this request.",
+          success: true,
+          error: false,
+          type: "invoice_created",
+          orderId: existingAttempt.orderId,
+          transactionId: existingAttempt._id,
+          nowPaymentsInvoiceId: existingAttempt.nowPaymentInvoiceId,
+          paymentUrl: existingAttempt.invoiceUrl,
+          amount: existingAttempt.planPriceAtPurchase,
+          currency: existingAttempt.planCurrencyAtPurchase,
+        });
+      }
+
+      if (
+        existingAttempt.invoiceCreationStatus === "creating" ||
+        existingAttempt.invoiceCreationStatus === "unknown"
+      ) {
+        return response.status(202).json({
+          message:
+            "Your invoice creation is still being processed. Please do not start another payment attempt yet.",
+          success: true,
+          error: false,
+          type: "payment_creation_pending",
+          orderId: existingAttempt.orderId,
+          transactionId: existingAttempt._id,
+        });
+      }
+
+      return response.status(409).json({
+        message:
+          "This payment attempt could not create an invoice. Please start a new payment attempt.",
+        success: false,
+        error: true,
+        type: "invoice_creation_failed",
+        transactionId: existingAttempt._id,
+      });
+    }
+
+    // -----------------------------------------
+    // Find Escort and Plan
+    // -----------------------------------------
+
+    const [escort, plan] = await Promise.all([
+      EscortModel.findById(userId),
+      ExtraPlanModel.findById(planId),
+    ]);
 
     if (!escort) {
       return response.status(404).json({
-        message: "Escort not found",
+        message: "Escort not found.",
         success: false,
         error: true,
       });
     }
 
-    // -----------------------------------------
-    // Find Extra Plan
-    // -----------------------------------------
-
-    const plan = await ExtraPlanModel.findById(planId);
-
     if (!plan) {
       return response.status(404).json({
-        message: "Extra plan not found",
+        message: "Extra plan not found.",
         success: false,
         error: true,
       });
@@ -348,16 +422,21 @@ export const createExtraPlanTransaction = async (request, response) => {
     }
 
     // -----------------------------------------
-    // Validate price
+    // Validate plan details
     // -----------------------------------------
 
+    const planPrice = Number(plan.price);
+    const planCurrency = String(plan.currency || "AUD").toUpperCase();
+    const planSlots = Number(plan.totalSlots ?? 1);
+
     if (
-      plan.price === null ||
-      plan.price === undefined ||
-      Number(plan.price) < 0
+      !Number.isFinite(planPrice) ||
+      planPrice <= 0 ||
+      !Number.isFinite(planSlots) ||
+      planSlots < 0
     ) {
       return response.status(400).json({
-        message: "Invalid plan amount",
+        message: "Invalid plan amount or slots.",
         success: false,
         error: true,
       });
@@ -365,7 +444,7 @@ export const createExtraPlanTransaction = async (request, response) => {
 
     // -----------------------------------------
     // Check same plan already active
-    // Availability is EXCLUDED
+    // Availability excluded
     // -----------------------------------------
 
     if (plan.planType !== "availability") {
@@ -389,55 +468,43 @@ export const createExtraPlanTransaction = async (request, response) => {
       }
     }
 
-    //------------------------------------------
-    // Check active Payment Statuses
-    //------------------------------------------
+    // -----------------------------------------
+    // Create unique order ID
+    // -----------------------------------------
 
-    const activePaymentStatuses = [
-      "pending",
-      "waiting",
-      "confirming",
-      "confirmed",
-      "sending",
-      "partially_paid",
-    ];
+    const orderId = `EXTRA_${crypto.randomUUID()}`;
 
-    const existingPayment = await ExtraPlanSubscriptionModel.findOne({
+    // -----------------------------------------
+    // Create transaction BEFORE invoice request
+    // -----------------------------------------
+
+    transaction = await ExtraPlanSubscriptionModel.create({
       userId,
+      planId,
       planType: plan.planType,
-      status: {
-        $in: activePaymentStatuses,
-      },
+      planName: plan.title,
+      duration: plan.duration,
+      price: planPrice,
+      currency: planCurrency,
+      totalSlots: planSlots,
+
+      orderId,
+      idempotencyKey: normalizedKey,
+
+      planPriceAtPurchase: planPrice,
+      planCurrencyAtPurchase: planCurrency,
+      planSlotsAtPurchase: planSlots,
+      planDurationAtPurchase: String(plan.duration),
+
+      totalCredits: 0,
+      remainingCredits: 0,
+
+      isActive: false,
+      activatedAt: null,
+
+      status: "pending",
+      invoiceCreationStatus: "creating",
     });
-
-    if (existingPayment) {
-      return response.status(200).json({
-        message: `You already have a payment in progress for ${existingPayment.planName}. Please complete it before purchasing this plan again.`,
-        success: true,
-        error: false,
-        type: "payment_in_progress",
-        transaction: existingPayment,
-        paymentUrl: existingPayment.invoiceUrl,
-      });
-    }
-
-    // -----------------------------------------
-    // Create Order ID
-    // -----------------------------------------
-
-    const orderId = `EXTRA_${userId}_${plan._id}_${Date.now()}`;
-
-    // -----------------------------------------
-    // Free Extra Plan
-    // -----------------------------------------
-
-    if (Number(plan.price) === 0) {
-      return response.status(400).json({
-        message: `Free ${plan.title} plans are not supported.`,
-        success: false,
-        error: true,
-      });
-    }
 
     // -----------------------------------------
     // NOWPayments payload
@@ -448,8 +515,8 @@ export const createExtraPlanTransaction = async (request, response) => {
     const cancelUrl = `${process.env.PAYMENT_CANCEL_URL}?orderId=${encodeURIComponent(orderId)}`;
 
     const paymentData = {
-      price_amount: Number(plan.price),
-      price_currency: plan.currency || "AUD",
+      price_amount: planPrice,
+      price_currency: planCurrency,
       order_id: orderId,
       order_description: `Extra Plan - ${plan.title}`,
       ipn_callback_url: process.env.NOWPAYMENTS_EXTRA_IPN_URL,
@@ -461,65 +528,206 @@ export const createExtraPlanTransaction = async (request, response) => {
     // Create NOWPayments invoice
     // -----------------------------------------
 
-    const nowPaymentRes = await axios.post(
-      `${process.env.NOWPAYMENTS_API_URL}/invoice`,
-      paymentData,
-      {
-        headers: {
-          "x-api-key": process.env.NOWPAYMENTS_API_KEY,
-          "Content-Type": "application/json",
+    let nowPaymentRes;
+
+    try {
+      nowPaymentRes = await axios.post(
+        `${process.env.NOWPAYMENTS_API_URL}/invoice`,
+        paymentData,
+        {
+          headers: {
+            "x-api-key": process.env.NOWPAYMENTS_API_KEY,
+            "Content-Type": "application/json",
+          },
+          timeout: 30000,
         },
-        timeout: 30000,
-      },
-    );
+      );
+    } catch (apiError) {
+      const statusCode = apiError?.response?.status;
+
+      // Network/timeout/server errors can have an
+      // ambiguous result: provider may have created invoice.
+      const isAmbiguous =
+        !apiError.response ||
+        statusCode >= 500 ||
+        apiError.code === "ECONNABORTED" ||
+        apiError.code === "ETIMEDOUT";
+
+      if (isAmbiguous) {
+        await ExtraPlanSubscriptionModel.updateOne(
+          { _id: transaction._id },
+          {
+            $set: {
+              invoiceCreationStatus: "unknown",
+            },
+          },
+        );
+
+        return response.status(202).json({
+          message:
+            "Invoice creation status is uncertain. Please wait for verification before retrying.",
+          success: true,
+          error: false,
+          type: "payment_creation_pending",
+          orderId,
+          transactionId: transaction._id,
+        });
+      }
+
+      await ExtraPlanSubscriptionModel.updateOne(
+        { _id: transaction._id },
+        {
+          $set: {
+            invoiceCreationStatus: "failed",
+            status: "invoice_failed",
+          },
+        },
+      );
+
+      return response.status(502).json({
+        message:
+          apiError?.response?.data?.message ||
+          "NOWPayments invoice creation failed.",
+        success: false,
+        error: true,
+        type: "invoice_creation_failed",
+      });
+    }
 
     console.log("NOWPAYMENTS EXTRA PLAN RESPONSE:", nowPaymentRes.data);
 
     const paymentUrl = nowPaymentRes.data?.invoice_url;
+    const invoiceId = nowPaymentRes.data?.id;
 
-    if (!paymentUrl) {
-      return response.status(400).json({
-        message: "Invoice URL not found in NOWPayments response.",
-        success: false,
-        error: true,
+    if (!paymentUrl || !invoiceId) {
+      await ExtraPlanSubscriptionModel.updateOne(
+        { _id: transaction._id },
+        {
+          $set: {
+            invoiceCreationStatus: "unknown",
+          },
+        },
+      );
+
+      return response.status(202).json({
+        message:
+          "NOWPayments response is incomplete. Invoice status requires verification.",
+        success: true,
+        error: false,
+        type: "payment_creation_pending",
+        orderId,
+        transactionId: transaction._id,
       });
     }
 
     // -----------------------------------------
-    // IMPORTANT
+    // Save invoice details
     // -----------------------------------------
-    // Do NOT create ExtraPlanSubscriptionModel
-    // record here.
-    //
-    // Record will be created/updated from webhook
-    // after NOWPayments sends payment status.
-    // -----------------------------------------
+
+    await ExtraPlanSubscriptionModel.updateOne(
+      {
+        _id: transaction._id,
+        invoiceCreationStatus: "creating",
+      },
+      {
+        $set: {
+          nowPaymentInvoiceId: String(invoiceId),
+          invoiceUrl: paymentUrl,
+          invoiceCreationStatus: "created",
+        },
+      },
+    );
 
     return response.status(200).json({
-      message: `Your ${plan.title} plan payment invoice has been created successfully. Please proceed to the payment page to complete your payment.`,
+      message: `Your ${plan.title} plan invoice has been created successfully.`,
       success: true,
       error: false,
-      type: "paid",
+      type: "invoice_created",
       orderId,
-      nowPaymentsInvoiceId: nowPaymentRes.data?.id,
+      transactionId: transaction._id,
+      nowPaymentsInvoiceId: invoiceId,
       paymentUrl,
+      amount: planPrice,
+      currency: planCurrency,
     });
   } catch (error) {
-    console.log(
+    console.error(
       "EXTRA PLAN PAYMENT ERROR:",
-      error?.response?.data?.message || error?.message,
+      error?.response?.data || error?.message,
     );
 
-    console.log(
-      "EXTRA PLAN PAYMENT DETAILS:",
-      JSON.stringify(error?.response?.data, null, 2),
-    );
+    // -----------------------------------------
+    // Handle unexpected error after transaction
+    // -----------------------------------------
+
+    if (transaction?._id) {
+      try {
+        await ExtraPlanSubscriptionModel.updateOne(
+          {
+            _id: transaction._id,
+            invoiceCreationStatus: "creating",
+          },
+          {
+            $set: {
+              invoiceCreationStatus: "unknown",
+            },
+          },
+        );
+      } catch (updateError) {
+        console.error("TRANSACTION STATUS UPDATE ERROR:", updateError.message);
+      }
+    }
+
+    // -----------------------------------------
+    // Duplicate key race handling
+    // -----------------------------------------
+
+    if (error?.code === 11000) {
+      const existingAttempt = await ExtraPlanSubscriptionModel.findOne({
+        userId,
+        idempotencyKey: request.headers["idempotency-key"],
+      });
+
+      if (existingAttempt) {
+        if (existingAttempt.planId.toString() !== planId.toString()) {
+          return response.status(409).json({
+            message: "Idempotency key was already used for another plan.",
+            success: false,
+            error: true,
+          });
+        }
+
+        if (
+          existingAttempt.invoiceCreationStatus === "created" &&
+          existingAttempt.invoiceUrl
+        ) {
+          return response.status(200).json({
+            message: "Invoice already created.",
+            success: true,
+            error: false,
+            type: "invoice_created",
+            orderId: existingAttempt.orderId,
+            transactionId: existingAttempt._id,
+            nowPaymentsInvoiceId: existingAttempt.nowPaymentInvoiceId,
+            paymentUrl: existingAttempt.invoiceUrl,
+          });
+        }
+
+        return response.status(202).json({
+          message: "Payment attempt is being processed.",
+          success: true,
+          error: false,
+          type: "payment_creation_pending",
+          orderId: existingAttempt.orderId,
+          transactionId: existingAttempt._id,
+        });
+      }
+    }
 
     return response.status(500).json({
-      message: "Failed to create extra plan transaction",
+      message: "Failed to create extra plan transaction.",
       success: false,
       error: true,
-      details: error?.response?.data || error?.message,
     });
   }
 };
@@ -649,12 +857,100 @@ export const activateExtraPlan = async ({ extraPayment, plan }) => {
 };
 
 // extra nowPayment webHook call
-export const extranowPaymentsWebhook = async (request, response) => {
-  try {
-    //------------- 1. GET WEBHOOK EVENT -------------//
-    const event = request.body;
+// =============================================
+// 1. SORT OBJECT FOR NOWPAYMENTS SIGNATURE
+// =============================================
 
-    console.log("EXTRA NOWPAYMENTS WEBHOOK REQUEST BODY:", event);
+const sortObjectDeep = (obj) => {
+  if (Array.isArray(obj)) {
+    return obj.map(sortObjectDeep);
+  }
+
+  if (obj !== null && typeof obj === "object") {
+    return Object.keys(obj)
+      .sort()
+      .reduce((result, key) => {
+        result[key] = sortObjectDeep(obj[key]);
+        return result;
+      }, {});
+  }
+
+  return obj;
+};
+
+// =============================================
+// 2. VERIFY NOWPAYMENTS IPN SIGNATURE
+// =============================================
+
+const verifyNowPaymentsSignature = (rawBody, signature) => {
+  const secret = process.env.NOWPAYMENTS_IPN_SECRET;
+
+  if (
+    !secret ||
+    !signature ||
+    !Buffer.isBuffer(rawBody)
+  ) {
+    return false;
+  }
+
+  try {
+    const event = JSON.parse(rawBody.toString("utf8"));
+
+    const sortedPayload = JSON.stringify(sortObjectDeep(event));
+
+    const expectedSignature = crypto
+      .createHmac("sha512", secret.trim())
+      .update(sortedPayload)
+      .digest("hex");
+
+    const received = Buffer.from(signature.trim(), "hex");
+    const expected = Buffer.from(expectedSignature, "hex");
+
+    if (
+      received.length !== expected.length ||
+      received.length !== 64
+    ) {
+      return false;
+    }
+
+    return crypto.timingSafeEqual(received, expected);
+  } catch (error) {
+    console.error("NOWPAYMENTS SIGNATURE ERROR:", error.message);
+    return false;
+  }
+};
+
+// =============================================
+// 3. EXTRA NOWPAYMENTS WEBHOOK
+// =============================================
+
+export const extranowPaymentsWebhook = async (request, response) => {
+  let session;
+
+  try {
+    // -----------------------------------------
+    // Verify signature
+    // -----------------------------------------
+
+    const signature = request.headers["x-nowpayments-sig"];
+
+    const isValidSignature = verifyNowPaymentsSignature(
+      request.body,
+      signature,
+    );
+
+    if (!isValidSignature) {
+      console.log("EXTRA WEBHOOK: Invalid IPN signature");
+      return response.sendStatus(401);
+    }
+
+    // -----------------------------------------
+    // Parse raw body
+    // -----------------------------------------
+
+    const event = JSON.parse(request.body.toString("utf8"));
+
+    console.log("EXTRA NOWPAYMENTS WEBHOOK:", event);
 
     const {
       invoice_id,
@@ -664,98 +960,147 @@ export const extranowPaymentsWebhook = async (request, response) => {
       pay_currency,
       order_id,
       purchase_id,
+      price_amount,
+      price_currency,
     } = event;
 
-    //------------- 2. BASIC VALIDATION -------------//
+    // -----------------------------------------
+    // Basic validation
+    // -----------------------------------------
 
     if (!order_id || !payment_status) {
-      console.log("EXTRA WEBHOOK: order_id or payment_status missing");
+      return response.status(400).send("Missing order_id or payment_status");
+    }
 
+    if (
+      typeof order_id !== "string" ||
+      !order_id.startsWith("EXTRA_")
+    ) {
+      return response.status(400).send("Invalid extra plan order");
+    }
+
+    const supportedStatuses = [
+      "waiting",
+      "confirming",
+      "confirmed",
+      "sending",
+      "partially_paid",
+      "finished",
+      "failed",
+      "expired",
+      "refunded",
+      "wrong_amount",
+    ];
+
+    if (!supportedStatuses.includes(payment_status)) {
+      console.log("Unsupported NOWPayments status:", payment_status);
       return response.sendStatus(400);
     }
 
-    //------------- 3. ONLY EXTRA PLAN ORDER -------------//
+    // -----------------------------------------
+    // Find existing transaction by exact orderId
+    // -----------------------------------------
 
-    if (!order_id.startsWith("EXTRA_")) {
-      console.log("EXTRA WEBHOOK: Invalid order type", order_id);
+    const existingPayment =
+      await ExtraPlanSubscriptionModel.findOne({
+        orderId: order_id,
+      });
 
-      return response.sendStatus(400);
-    }
+    if (!existingPayment) {
+      console.log("Extra payment transaction not found:", order_id);
 
-    //------------- 4. EXTRACT USER ID & PLAN ID -------------//
-
-    const orderParts = order_id.split("_");
-    const userId = orderParts[1];
-    const planId = orderParts[2];
-
-    if (!userId || !planId) {
-      console.log("Invalid extra plan order ID:", order_id);
-
-      return response.sendStatus(400);
-    }
-
-    //------------- 5. FIND ESCORT -------------//
-
-    const escort = await EscortModel.findById(userId);
-
-    if (!escort) {
-      console.log("Escort not found:", userId);
-
+      // Return error so NOWPayments can retry.
       return response.sendStatus(404);
     }
 
-    //------------- 6. FIND EXTRA PLAN -------------//
+    // -----------------------------------------
+    // Validate invoice ID when both are present
+    // -----------------------------------------
 
-    const plan = await ExtraPlanModel.findById(planId);
-
-    if (!plan) {
-      console.log("Extra plan not found:", planId);
-
-      return response.sendStatus(404);
+    if (
+      invoice_id &&
+      existingPayment.nowPaymentInvoiceId &&
+      String(invoice_id) !== String(existingPayment.nowPaymentInvoiceId)
+    ) {
+      console.log("Invoice ID mismatch:", order_id);
+      return response.sendStatus(400);
     }
 
-    //------------- 7. INVOICE URL -------------//
+    // -----------------------------------------
+    // Validate purchase-time fiat amount/currency
+    // Do NOT compare pay_amount with plan price.
+    // pay_amount is the crypto payment amount.
+    // -----------------------------------------
 
-    const invoiceUrl = invoice_id
-      ? `https://nowpayments.io/payment?iid=${invoice_id}`
-      : null;
+    const amountMismatch =
+      price_amount !== undefined &&
+      Number(price_amount) !==
+        Number(existingPayment.planPriceAtPurchase);
 
-    //------------- 8. PAYMENT STATUS -------------//
+    const currencyMismatch =
+      price_currency !== undefined &&
+      String(price_currency).toUpperCase() !==
+        String(existingPayment.planCurrencyAtPurchase).toUpperCase();
 
-    const successfulStatus = "finished";
+    if (amountMismatch || currencyMismatch) {
+      await ExtraPlanSubscriptionModel.updateOne(
+        { _id: existingPayment._id },
+        {
+          $set: {
+            status: "wrong_amount",
+            isActive: false,
+            ...(invoice_id
+              ? { nowPaymentInvoiceId: String(invoice_id) }
+              : {}),
+            ...(payment_id
+              ? { paymentId: String(payment_id) }
+              : {}),
+            ...(pay_amount !== undefined
+              ? { payAmount: String(pay_amount) }
+              : {}),
+            ...(pay_currency
+              ? { payCurrency: String(pay_currency) }
+              : {}),
+            ...(purchase_id
+              ? { purchaseId: String(purchase_id) }
+              : {}),
+          },
+        },
+      );
 
-    const failedStatuses = ["failed", "expired", "refunded"];
+      console.error("Extra plan payment amount/currency mismatch:", {
+        order_id,
+        expectedAmount: existingPayment.planPriceAtPurchase,
+        receivedAmount: price_amount,
+        expectedCurrency: existingPayment.planCurrencyAtPurchase,
+        receivedCurrency: price_currency,
+      });
 
-    //------------- 9. FIND EXISTING PAYMENT -------------//
+      // Do not activate. Record for manual reconciliation.
+      return response.sendStatus(200);
+    }
 
-    let payment = await ExtraPlanSubscriptionModel.findOne({
-      orderId: order_id,
-    });
+    // -----------------------------------------
+    // Start MongoDB transaction
+    // -----------------------------------------
 
-    //------------- 10. EXISTING PAYMENT -------------//
+    session = await mongoose.startSession();
 
-    if (payment) {
-      //------------- Duplicate webhook -------------//
+    await session.withTransaction(async () => {
+      const payment = await ExtraPlanSubscriptionModel.findOne({
+        orderId: order_id,
+      }).session(session);
 
-      if (
-        payment.status === payment_status &&
-        payment.paymentId === String(payment_id || "")
-      ) {
-        console.log("Duplicate extra plan webhook:", order_id, payment_status);
-
-        return response.sendStatus(200);
+      if (!payment) {
+        throw new Error("Extra plan payment not found during activation");
       }
 
-      //------------- UPDATE PAYMENT DATA -------------//
-
-      payment.status = payment_status;
+      // ---------------------------------------
+      // Save payment details
+      // ---------------------------------------
 
       if (invoice_id) {
         payment.nowPaymentInvoiceId = String(invoice_id);
-      }
-
-      if (invoiceUrl) {
-        payment.invoiceUrl = invoiceUrl;
       }
 
       if (payment_id) {
@@ -767,118 +1112,229 @@ export const extranowPaymentsWebhook = async (request, response) => {
       }
 
       if (pay_currency) {
-        payment.payCurrency = pay_currency;
+        payment.payCurrency = String(pay_currency);
       }
 
       if (purchase_id) {
         payment.purchaseId = String(purchase_id);
       }
 
-      //------------- FINAL PAYMENT SUCCESS -------------//
+      // ---------------------------------------
+      // Invoice creation may still be marked
+      // creating if webhook arrives before the
+      // invoice API response is saved.
+      // ---------------------------------------
 
-      if (payment_status === successfulStatus) {
-        // activateExtraPlan handles:
-        //
-        // availability
-        // OR
-        // boost-profile
-        // weekly-elite
-        // monthly-elite
-
-        await activateExtraPlan({
-          extraPayment: payment,
-          plan,
-        });
+      if (invoice_id && payment.invoiceCreationStatus !== "failed") {
+        payment.invoiceCreationStatus = "created";
       }
 
-      //------------- FAILED PAYMENT -------------//
+      // ---------------------------------------
+      // Already activated: never increment again
+      // ---------------------------------------
 
-      if (failedStatuses.includes(payment_status)) {
-        payment.isActive = false;
+      if (payment.activatedAt) {
+        // Record later refund/failure status for
+        // reconciliation, but do not silently
+        // revoke credits or subscription.
+        if (
+          payment_status === "refunded" ||
+          payment_status === "failed" ||
+          payment_status === "expired"
+        ) {
+          payment.status = payment_status;
+        }
 
-        await payment.save();
+        await payment.save({ session });
+        return;
       }
 
-      //------------- SAVE PROCESSING STATUS -------------//
+      // ---------------------------------------
+      // Failed / expired / refunded
+      // ---------------------------------------
 
       if (
-        payment_status !== successfulStatus &&
-        !failedStatuses.includes(payment_status)
+        ["failed", "expired", "refunded"].includes(payment_status)
       ) {
-        await payment.save();
+        payment.status = payment_status;
+        payment.isActive = false;
+
+        await payment.save({ session });
+        return;
       }
 
-      console.log("Extra plan payment updated:", order_id, payment_status);
+      // ---------------------------------------
+      // Wrong amount from provider
+      // ---------------------------------------
 
-      return response.sendStatus(200);
-    }
+      if (payment_status === "wrong_amount") {
+        payment.status = "wrong_amount";
+        payment.isActive = false;
 
-    //------------- 11. CREATE NEW PAYMENT RECORD -( yaha par hume plan k accourding expiry update karna h )------------//
+        await payment.save({ session });
+        return;
+      }
 
-    payment = await ExtraPlanSubscriptionModel.create({
-      userId,
-      planId: plan._id,
-      planType: plan.planType,
-      planName: plan.title,
-      title: plan.title,
-      price: plan.price,
-      amount: plan.price,
-      currency: plan.currency || "AUD",
-      duration: plan.duration,
-      totalSlots: plan.totalSlots,
-      nowPaymentInvoiceId: invoice_id ? String(invoice_id) : undefined,
-      invoiceUrl,
-      orderId: order_id,
-      paymentId: payment_id ? String(payment_id) : undefined,
-      payAmount: pay_amount !== undefined ? String(pay_amount) : undefined,
-      payCurrency: pay_currency || undefined,
-      purchaseId: purchase_id ? String(purchase_id) : undefined,
-      status: payment_status,
-      isActive: false,
+      // ---------------------------------------
+      // Processing payment statuses
+      // ---------------------------------------
+
+      if (payment_status !== "finished") {
+        payment.status = payment_status;
+        payment.isActive = false;
+
+        await payment.save({ session });
+        return;
+      }
+
+      // =======================================
+      // PAYMENT SUCCESS - ACTIVATE EXACTLY ONCE
+      // =======================================
+
+      const now = new Date();
+
+      const slots = Number(payment.planSlotsAtPurchase);
+
+      if (!Number.isFinite(slots) || slots < 0) {
+        throw new Error("Invalid purchase-time plan slots");
+      }
+
+      const escortUpdate = {
+        $addToSet: {
+          extraPlanSubscriptions: payment._id,
+        },
+      };
+
+      // ---------------------------------------
+      // AVAILABILITY
+      // ---------------------------------------
+
+      if (payment.planType === "availability") {
+        payment.totalCredits = slots;
+        payment.remainingCredits = slots;
+
+        payment.subscriptionStart = null;
+        payment.subscriptionExpiry = null;
+        payment.isActive = true;
+
+        escortUpdate.$inc = {
+          "availability.totalAvailability": slots,
+        };
+      }
+
+      // ---------------------------------------
+      // BOOST PROFILE
+      // ---------------------------------------
+
+      else if (payment.planType === "boost-profile") {
+        payment.totalCredits = slots;
+        payment.remainingCredits = slots;
+
+        payment.subscriptionStart = null;
+        payment.subscriptionExpiry = null;
+        payment.isActive = true;
+
+        escortUpdate.$inc = {
+          "boost.totalBoost": slots,
+          "boost.extraPlanBoost": slots,
+        };
+      }
+
+      // ---------------------------------------
+      // WEEKLY ELITE - 7 DAYS FROM PAYMENT
+      // ---------------------------------------
+
+      else if (payment.planType === "weekly-elite") {
+        const expiryDate = new Date(now);
+        expiryDate.setDate(expiryDate.getDate() + 7);
+
+        payment.totalCredits = slots;
+        payment.remainingCredits = slots;
+
+        payment.subscriptionStart = now;
+        payment.subscriptionExpiry = expiryDate;
+        payment.isActive = true;
+
+        escortUpdate.$inc = {
+          "weeklyElite.totalWeeklyElite": slots,
+        };
+
+        escortUpdate.$set = {
+          "weeklyElite.weeklyEliteExpiry": expiryDate,
+        };
+      }
+
+      // ---------------------------------------
+      // MONTHLY ELITE - 30 DAYS FROM PAYMENT
+      // ---------------------------------------
+
+      else if (payment.planType === "monthly-elite") {
+        const expiryDate = new Date(now);
+        expiryDate.setDate(expiryDate.getDate() + 30);
+
+        payment.totalCredits = slots;
+        payment.remainingCredits = slots;
+
+        payment.subscriptionStart = now;
+        payment.subscriptionExpiry = expiryDate;
+        payment.isActive = true;
+
+        escortUpdate.$inc = {
+          "monthlyElite.totalMonthlyElite": slots,
+        };
+
+        escortUpdate.$set = {
+          "monthlyElite.monthlyEliteExpiry": expiryDate,
+        };
+      } else {
+        throw new Error(`Unsupported plan type: ${payment.planType}`);
+      }
+
+      // ---------------------------------------
+      // Mark payment activated
+      // ---------------------------------------
+
+      payment.status = "finished";
+      payment.activatedAt = now;
+
+      // ---------------------------------------
+      // Update Escort inside same transaction
+      // ---------------------------------------
+
+      const updatedEscort = await EscortModel.findByIdAndUpdate(
+        payment.userId,
+        escortUpdate,
+        {
+          new: true,
+          session,
+        },
+      );
+
+      if (!updatedEscort) {
+        throw new Error("Escort not found while activating extra plan");
+      }
+
+      // ---------------------------------------
+      // Save payment inside same transaction
+      // ---------------------------------------
+
+      await payment.save({ session });
+
+      console.log("Extra plan activated successfully:", order_id);
     });
-
-    //------------- 12. NEW PAYMENT - SUCCESS -------------//
-
-    if (payment_status === successfulStatus) {
-      await activateExtraPlan({
-        extraPayment: payment,
-        plan,
-      });
-    }
-
-    //------------- 13. NEW PAYMENT - FAILED -------------//
-    else if (failedStatuses.includes(payment_status)) {
-      payment.isActive = false;
-
-      await payment.save();
-    }
-
-    //------------- 14. PROCESSING PAYMENT -------------//
-
-    /*
-            pending
-            waiting
-            confirming
-            confirmed
-            sending
-            partially_paid
-
-            Record already created above.
-
-            isActive remains false.
-        */
-
-    console.log("Extra plan payment created:", order_id, payment_status);
 
     return response.sendStatus(200);
   } catch (error) {
-    console.log("EXTRA NOWPAYMENTS WEBHOOK ERROR:");
-
-    console.log(error?.response?.data || error?.message);
+    console.error("EXTRA NOWPAYMENTS WEBHOOK ERROR:", error);
 
     return response.sendStatus(500);
+  } finally {
+    if (session) {
+      await session.endSession();
+    }
   }
 };
+
 
 // Fetch escort's active/usable purchased extra plans
 export const fetchEscortExtraPurchasePlan = async (request, response) => {

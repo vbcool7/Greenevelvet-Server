@@ -238,10 +238,12 @@ export const saveStep3Content = async (req, res) => {
         });
       }
 
-      if (existingWebsite.status !== "draft") {
+      const allowedStatuses = ["draft", "published"];
+
+      if (!allowedStatuses.includes(existingWebsite.status)) {
         return res.status(409).json({
           success: false,
-          message: "Only draft websites can be updated here.",
+          message: "This website cannot be edited in its current status.",
         });
       }
     }
@@ -714,9 +716,11 @@ export const saveStep3Content = async (req, res) => {
 
     // 22. DETERMINE NEXT STEP
     const nextStep = existingWebsite
-      ? isPaid
+      ? existingWebsite.status === "published"
         ? existingWebsite.currentStep || 5
-        : 4
+        : isPaid
+          ? existingWebsite.currentStep || 5
+          : 4
       : 4;
 
     // 23. IDENTIFY OLD CLOUDINARY IMAGES TO DELETE
@@ -838,12 +842,11 @@ export const saveStep3Content = async (req, res) => {
     let website;
 
     if (existingWebsite) {
-      // Update existing draft - NO UPSERT
       website = await EscortWebsiteModel.findOneAndUpdate(
         {
           _id: existingWebsite._id,
           userId,
-          status: "draft",
+          status: existingWebsite.status,
         },
         {
           $set: {
@@ -864,11 +867,10 @@ export const saveStep3Content = async (req, res) => {
 
       if (!website) {
         throw new Error(
-          "Draft could not be updated. Please refresh and try again.",
+          "Website could not be updated. Please refresh and try again.",
         );
       }
     } else {
-      // First-time website creation
       website = await EscortWebsiteModel.create({
         userId,
         templateId: template._id,
@@ -923,7 +925,9 @@ export const saveStep3Content = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: existingWebsite
-        ? "Draft website updated successfully"
+        ? existingWebsite.status === "published"
+          ? "Published website updated successfully"
+          : "Draft website updated successfully"
         : "Website draft created successfully",
 
       data: {
@@ -989,8 +993,7 @@ export const getMyWebsite = async (req, res) => {
     const websiteStatus = website.status;
     const paymentStatus = website.payment?.status || "pending";
 
-    let resumeStep = website.currentStep || 3;
-
+    let resumeStep = Math.min(Math.max(Number(website.currentStep) || 1, 1), 5);
     let websiteType;
     let nextAction;
     let message;

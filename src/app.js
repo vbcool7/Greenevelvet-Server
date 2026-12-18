@@ -45,6 +45,9 @@ app.use(
   }),
 );
 
+app.use("/nowpayments", subcribedRouter);
+app.use("/extra", extraRouter);
+
 app.use(
   express.json({
     verify: (req, _res, buf) => {
@@ -96,9 +99,7 @@ app.use("/cms", cmsRouter);
 app.use("/subscription", subscriptionRouter);
 app.use("/contact", contactRouter);
 app.use("/settings", settingsRouter);
-app.use("/nowpayments", subcribedRouter);
 app.use("/uglymugs", uglymugsRouter);
-app.use("/extra", extraRouter);
 app.use("/notification", notificationRouter);
 app.use("/support", prioritySupportRouter);
 app.use("/review", reviewRouter);
