@@ -1,9 +1,9 @@
+import mongoose from "mongoose";
 import AdminModel from "../models/adminModel.js";
 import EscortModel from "../models/escortModel.js";
 import PrioritySupportModel from "../models/prioritySupportModel.js";
 import { decrypt } from "../utils/crypto.js";
 import { createAndSendNotification } from "../utils/notificationHelper.js";
-
 import { sendPrioritySupportReplyEmail } from "../utils/sendRegistrationNotification.js";
 
 // create contact
@@ -473,6 +473,136 @@ export const deletePrioritySupportTicket = async (request, response) => {
       message: "Failed to delete support ticket",
       success: false,
       error: true,
+    });
+  }
+};
+
+// Bulk update priority support ticket status
+export const bulkUpdatePrioritySupportTicketStatus = async (
+  request,
+  response,
+) => {
+  try {
+    const { ticketIds, status } = request.body;
+
+    const allowedStatuses = ["pending", "in-progress", "resolved", "closed"];
+
+    if (!Array.isArray(ticketIds) || ticketIds.length === 0) {
+      return response.status(400).json({
+        success: false,
+        error: true,
+        message: "Please select at least one ticket",
+      });
+    }
+
+    if (!allowedStatuses.includes(status)) {
+      return response.status(400).json({
+        success: false,
+        error: true,
+        message: "Invalid ticket status",
+      });
+    }
+
+    const invalidIds = ticketIds.filter(
+      (id) => !mongoose.Types.ObjectId.isValid(id),
+    );
+
+    if (invalidIds.length > 0) {
+      return response.status(400).json({
+        success: false,
+        error: true,
+        message: "One or more invalid ticket IDs",
+        invalidIds,
+      });
+    }
+
+    const uniqueIds = [...new Set(ticketIds.map(String))];
+
+    const updateFields = { status };
+
+    // Maintain existing closed-ticket business logic
+    if (status === "closed") {
+      updateFields.isActive = false;
+    }
+
+    const result = await PrioritySupportModel.updateMany(
+      {
+        _id: { $in: uniqueIds },
+      },
+      {
+        $set: updateFields,
+      },
+    );
+
+    return response.status(200).json({
+      success: true,
+      error: false,
+      message: "Selected priority support tickets updated successfully",
+      data: {
+        requestedCount: uniqueIds.length,
+        matchedCount: result.matchedCount,
+        modifiedCount: result.modifiedCount,
+      },
+    });
+  } catch (error) {
+    console.log("Bulk priority support status update error:", error);
+
+    return response.status(500).json({
+      success: false,
+      error: true,
+      message: error.message,
+    });
+  }
+};
+
+// Bulk delete priority support tickets
+export const bulkDeletePrioritySupportTickets = async (request, response) => {
+  try {
+    const { ticketIds } = request.body;
+
+    if (!Array.isArray(ticketIds) || ticketIds.length === 0) {
+      return response.status(400).json({
+        success: false,
+        error: true,
+        message: "Please select at least one ticket",
+      });
+    }
+
+    const invalidIds = ticketIds.filter(
+      (id) => !mongoose.Types.ObjectId.isValid(id),
+    );
+
+    if (invalidIds.length > 0) {
+      return response.status(400).json({
+        success: false,
+        error: true,
+        message: "One or more invalid ticket IDs",
+        invalidIds,
+      });
+    }
+
+    const uniqueIds = [...new Set(ticketIds.map(String))];
+
+    const result = await PrioritySupportModel.deleteMany({
+      _id: { $in: uniqueIds },
+    });
+
+    return response.status(200).json({
+      success: true,
+      error: false,
+      message: "Selected priority support tickets deleted successfully",
+      data: {
+        requestedCount: uniqueIds.length,
+        deletedCount: result.deletedCount,
+      },
+    });
+  } catch (error) {
+    console.log("Bulk priority support delete error:", error);
+
+    return response.status(500).json({
+      success: false,
+      error: true,
+      message: error.message,
     });
   }
 };

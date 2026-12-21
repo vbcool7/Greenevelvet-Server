@@ -364,3 +364,120 @@ export const deleteContact = async (request, response) => {
     });
   }
 };
+
+// Bulk update contact ticket status
+export const bulkUpdateContactStatus = async (request, response) => {
+  try {
+    const { ticketIds, status } = request.body;
+
+    const validStatus = ["pending", "in-progress", "resolved", "closed"];
+
+    if (!Array.isArray(ticketIds) || ticketIds.length === 0) {
+      return response.status(400).json({
+        success: false,
+        error: true,
+        message: "Please select at least one ticket",
+      });
+    }
+
+    if (!validStatus.includes(status)) {
+      return response.status(400).json({
+        success: false,
+        error: true,
+        message: "Invalid status value",
+      });
+    }
+
+    const invalidIds = ticketIds.filter(
+      (id) => !mongoose.Types.ObjectId.isValid(id),
+    );
+
+    if (invalidIds.length > 0) {
+      return response.status(400).json({
+        success: false,
+        error: true,
+        message: "One or more invalid ticket IDs",
+        invalidIds,
+      });
+    }
+
+    const uniqueIds = [...new Set(ticketIds.map(String))];
+
+    const result = await ContactModel.updateMany(
+      { _id: { $in: uniqueIds } },
+      { $set: { status } },
+    );
+
+    return response.status(200).json({
+      success: true,
+      error: false,
+      message: "Selected ticket statuses updated successfully",
+      data: {
+        requestedCount: uniqueIds.length,
+        matchedCount: result.matchedCount,
+        modifiedCount: result.modifiedCount,
+      },
+    });
+  } catch (error) {
+    console.log("Bulk contact status update error:", error);
+
+    return response.status(500).json({
+      success: false,
+      error: true,
+      message: error.message,
+    });
+  }
+};
+
+// Bulk delete contact tickets
+export const bulkDeleteContacts = async (request, response) => {
+  try {
+    const { ticketIds } = request.body;
+
+    if (!Array.isArray(ticketIds) || ticketIds.length === 0) {
+      return response.status(400).json({
+        success: false,
+        error: true,
+        message: "Please select at least one ticket",
+      });
+    }
+
+    const invalidIds = ticketIds.filter(
+      (id) => !mongoose.Types.ObjectId.isValid(id),
+    );
+
+    if (invalidIds.length > 0) {
+      return response.status(400).json({
+        success: false,
+        error: true,
+        message: "One or more invalid ticket IDs",
+        invalidIds,
+      });
+    }
+
+    const uniqueIds = [...new Set(ticketIds.map(String))];
+
+    const result = await ContactModel.deleteMany({
+      _id: { $in: uniqueIds },
+    });
+
+    return response.status(200).json({
+      success: true,
+      error: false,
+      message: "Selected contact tickets deleted successfully",
+      data: {
+        requestedCount: uniqueIds.length,
+        deletedCount: result.deletedCount,
+      },
+    });
+  } catch (error) {
+    console.log("Bulk contact delete error:", error);
+
+    return response.status(500).json({
+      success: false,
+      error: true,
+      message: error.message,
+    });
+  }
+};
+
