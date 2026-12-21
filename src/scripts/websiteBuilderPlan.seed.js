@@ -1,6 +1,6 @@
 import WebsiteBuilderPlanModel from "../models/websiteBuilderPlan.model.js";
 import dotenv from "dotenv";
-import connectDB from "../config/connectDB.js";
+import connectDB from "../config/db.js";
 
 dotenv.config();
 const DEFAULT_WEBSITE_BUILDER_PLANS = [
