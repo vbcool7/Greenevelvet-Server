@@ -27,6 +27,7 @@ import feedbackRouter from "./routes/feeback.route.js";
 import liveCamRouter from "./routes/livecamRouter.js";
 import websiteTemplateRouter from "./routes/websiteTemplateRoutes.js";
 import erscortWebsiteRouter from "./routes/escortWebsiteRouter.js";
+import websiteBuilderPlanRouter from "./routes/websitebuilderPlanRoute.js";
 
 const app = express();
 
@@ -122,6 +123,7 @@ app.use("/api/livecam", liveCamRouter);
 
 app.use("/templates", websiteTemplateRouter);
 app.use("/website", erscortWebsiteRouter);
+app.use("/builderplan", websiteBuilderPlanRouter);
 
 /* Global Error Handler */
 app.use((err, req, res, next) => {
