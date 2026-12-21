@@ -2,7 +2,7 @@ import WebsiteBuilderPlanModel from "../models/websiteBuilderPlan.model.js";
 import dotenv from "dotenv";
 import connectDB from "../config/db.js";
 
-dotenv.config();
+dotenv.config({ path: "../../.env" });
 const DEFAULT_WEBSITE_BUILDER_PLANS = [
   {
     planKey: "BASIC",
