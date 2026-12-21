@@ -1,5 +1,8 @@
 import WebsiteBuilderPlanModel from "../models/websiteBuilderPlan.model.js";
+import dotenv from "dotenv";
+import connectDB from "../config/connectDB.js";
 
+dotenv.config();
 const DEFAULT_WEBSITE_BUILDER_PLANS = [
   {
     planKey: "BASIC",
@@ -108,3 +111,19 @@ initializeWebsiteBuilderPlans()
     console.error("Seed failed:", error);
     process.exit(1);
   });
+
+const runSeed = async () => {
+  try {
+    await connectDB();
+
+    await initializeWebsiteBuilderPlans();
+
+    console.log("Website Builder plans seeded successfully.");
+    process.exit(0);
+  } catch (error) {
+    console.error("Seed failed:", error);
+    process.exit(1);
+  }
+};
+
+runSeed();
