@@ -46,6 +46,14 @@ app.use(
   }),
 );
 
+// Website Builder NOWPayments Webhook
+app.use(
+  "/builderplan/nowpayments-webhook",
+  express.raw({
+    type: "application/json",
+  }),
+);
+
 app.use(
   express.json({
     verify: (req, _res, buf) => {

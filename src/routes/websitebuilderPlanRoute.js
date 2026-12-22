@@ -6,6 +6,9 @@ import {
   getAllWebsiteBuilderPlans,
   getAllActiveWebsiteBuilderPlans,
   getSingleWebsiteBuilderPlan,
+  createWebsiteBuilderTransaction,
+  getWebsiteBuilderTransaction,
+  websiteBuilderNowPaymentsWebhook,
 } from "../controllers/websiteBuilderPlan.controller.js";
 
 const websiteBuilderPlanRouter = Router();
@@ -36,6 +39,25 @@ websiteBuilderPlanRouter.get(
   "/single-plan/:id",
   protect(["Escort"]),
   getSingleWebsiteBuilderPlan,
+);
+
+// Escort - create transaction
+websiteBuilderPlanRouter.post(
+  "/create-transaction",
+  protect(["Escort"]),
+  createWebsiteBuilderTransaction,
+);
+
+// Escort - Get transaction status
+websiteBuilderPlanRouter.get(
+  "/transaction/:id",
+  protect(["Escort"]),
+  getWebsiteBuilderTransaction,
+);
+
+websiteBuilderPlanRouter.post(
+  "/nowpayments-webhook",
+  websiteBuilderNowPaymentsWebhook,
 );
 
 export default websiteBuilderPlanRouter;
