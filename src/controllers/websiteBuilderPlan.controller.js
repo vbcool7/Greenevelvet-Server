@@ -331,8 +331,8 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
       !process.env.NOWPAYMENTS_API_URL ||
       !process.env.NOWPAYMENTS_API_KEY ||
       !process.env.NOWPAYMENTS_WEBSITE_BUILDER_IPN_URL ||
-      !process.env.PAYMENT_SUCCESS_URL ||
-      !process.env.PAYMENT_CANCEL_URL
+      !process.env.NOWPAYMENTS_WEBSITE_BUILDER_SUCCESS_URL ||
+      !process.env.NOWPAYMENTS_WEBSITE_BUILDER_CANCEL_URL
     ) {
       console.error("Website Builder NOWPayments configuration is incomplete.");
 
@@ -349,9 +349,9 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
 
     const orderId = `WB_${crypto.randomUUID()}`;
 
-    const successUrl = `${process.env.PAYMENT_SUCCESS_URL}?orderId=${encodeURIComponent(orderId)}`;
+    const successUrl = `${process.env.NOWPAYMENTS_WEBSITE_BUILDER_SUCCESS_URL}?orderId=${encodeURIComponent(orderId)}`;
 
-    const cancelUrl = `${process.env.PAYMENT_CANCEL_URL}?orderId=${encodeURIComponent(orderId)}`;
+    const cancelUrl = `${process.env.NOWPAYMENTS_WEBSITE_BUILDER_CANCEL_URL}?orderId=${encodeURIComponent(orderId)}`;
 
     // -----------------------------------------
     // 7. CREATE TRANSACTION BEFORE INVOICE
