@@ -9,6 +9,7 @@ import {
   createWebsiteBuilderTransaction,
   getWebsiteBuilderTransaction,
   websiteBuilderNowPaymentsWebhook,
+  getMyPurchasedWebsiteBuilderPlan,
 } from "../controllers/websiteBuilderPlan.controller.js";
 
 const websiteBuilderPlanRouter = Router();
@@ -58,6 +59,12 @@ websiteBuilderPlanRouter.get(
 websiteBuilderPlanRouter.post(
   "/nowpayments-webhook",
   websiteBuilderNowPaymentsWebhook,
+);
+
+websiteBuilderPlanRouter.get(
+  "/my-purchased-plan",
+  protect(["Escort"]),
+  getMyPurchasedWebsiteBuilderPlan,
 );
 
 export default websiteBuilderPlanRouter;

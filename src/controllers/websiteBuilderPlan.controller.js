@@ -349,10 +349,21 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
 
     const orderId = `WB_${crypto.randomUUID()}`;
 
-    const successUrl = `${process.env.NOWPAYMENTS_WEBSITE_BUILDER_SUCCESS_URL}?orderId=${encodeURIComponent(orderId)}`;
+    const successUrl = new URL(
+      process.env.NOWPAYMENTS_WEBSITE_BUILDER_SUCCESS_URL,
+    );
 
-    const cancelUrl = `${process.env.NOWPAYMENTS_WEBSITE_BUILDER_CANCEL_URL}?orderId=${encodeURIComponent(orderId)}`;
+    successUrl.searchParams.set("payment", "success");
+    successUrl.searchParams.set("transactionId", String(transaction._id));
+    successUrl.searchParams.set("orderId", orderId);
 
+    const cancelUrl = new URL(
+      process.env.NOWPAYMENTS_WEBSITE_BUILDER_CANCEL_URL,
+    );
+
+    cancelUrl.searchParams.set("payment", "cancel");
+    cancelUrl.searchParams.set("transactionId", String(transaction._id));
+    cancelUrl.searchParams.set("orderId", orderId);
     // -----------------------------------------
     // 7. CREATE TRANSACTION BEFORE INVOICE
     // -----------------------------------------
@@ -399,8 +410,8 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
       order_id: orderId,
       order_description: `Website Builder - ${plan.title}`,
       ipn_callback_url: process.env.NOWPAYMENTS_WEBSITE_BUILDER_IPN_URL,
-      success_url: successUrl,
-      cancel_url: cancelUrl,
+      success_url: successUrl.toString(),
+      cancel_url: cancelUrl.toString(),
     };
 
     // -----------------------------------------
@@ -1093,5 +1104,50 @@ export const websiteBuilderNowPaymentsWebhook = async (request, response) => {
 
     // NOWPayments can retry after server errors.
     return response.sendStatus(500);
+  }
+};
+
+// =============================================
+// GET MY PURCHASED WEBSITE BUILDER PLAN
+// =============================================
+
+export const getMyPurchasedWebsiteBuilderPlan = async (request, response) => {
+  try {
+    const userId = request?.user?._id;
+
+    if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
+      return response.status(401).json({
+        success: false,
+        error: true,
+        message: "Unauthorized user.",
+      });
+    }
+
+    const transaction = await WebsiteBuilderTransactionModel.findOne({
+      userId,
+      paymentStatus: "finished",
+    })
+      .sort({ paidAt: -1 })
+      .select(
+        "orderId planId planSnapshot priceAmount priceCurrency paymentStatus paidAt createdAt",
+      )
+      .lean();
+
+    return response.status(200).json({
+      success: true,
+      error: false,
+      message: transaction
+        ? "Purchased plan fetched successfully."
+        : "No purchased plan found.",
+      data: transaction,
+    });
+  } catch (error) {
+    console.error("GET PURCHASED WEBSITE BUILDER PLAN:", error);
+
+    return response.status(500).json({
+      success: false,
+      error: true,
+      message: "Failed to fetch purchased plan.",
+    });
   }
 };
