@@ -397,7 +397,7 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
       invoiceCreationStatus: "creating",
       paymentStatus: "pending",
     });
-    
+
     successUrl.searchParams.set("transactionId", String(transaction._id));
     cancelUrl.searchParams.set("transactionId", String(transaction._id));
 
@@ -789,6 +789,16 @@ const verifyWebsiteBuilderNowPaymentsSignature = (rawBody, signature) => {
     if (received.length !== expected.length || received.length !== 64) {
       return false;
     }
+
+    console.log("WEBHOOK DEBUG:", {
+  isBuffer: Buffer.isBuffer(rawBody),
+  signatureReceived: !!signature,
+  signatureLength: signature?.length,
+  rawBody: rawBody?.toString("utf8"),
+  sortedPayload: sortedPayload,
+  expectedLength: expectedSignature.length,
+  receivedLength: signature?.trim().length,
+});
 
     return crypto.timingSafeEqual(received, expected);
   } catch (error) {
