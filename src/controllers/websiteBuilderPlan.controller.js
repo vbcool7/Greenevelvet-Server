@@ -845,6 +845,14 @@ export const websiteBuilderNowPaymentsWebhook = async (request, response) => {
       signature,
     );
 
+    console.log("WEBHOOK SIGNATURE DEBUG:", {
+  isBuffer: Buffer.isBuffer(request.body),
+  body: request.body?.toString("utf8"),
+  signatureExists: !!request.headers["x-nowpayments-sig"],
+  signatureLength:
+    request.headers["x-nowpayments-sig"]?.length,
+});
+
     if (!isValidSignature) {
       console.log("WEBSITE BUILDER WEBHOOK: Invalid IPN signature");
 
