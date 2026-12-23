@@ -354,7 +354,6 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     );
 
     successUrl.searchParams.set("payment", "success");
-    successUrl.searchParams.set("transactionId", String(transaction._id));
     successUrl.searchParams.set("orderId", orderId);
 
     const cancelUrl = new URL(
@@ -362,7 +361,6 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     );
 
     cancelUrl.searchParams.set("payment", "cancel");
-    cancelUrl.searchParams.set("transactionId", String(transaction._id));
     cancelUrl.searchParams.set("orderId", orderId);
     // -----------------------------------------
     // 7. CREATE TRANSACTION BEFORE INVOICE
@@ -399,6 +397,9 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
       invoiceCreationStatus: "creating",
       paymentStatus: "pending",
     });
+    
+    successUrl.searchParams.set("transactionId", String(transaction._id));
+    cancelUrl.searchParams.set("transactionId", String(transaction._id));
 
     // -----------------------------------------
     // 8. NOWPAYMENTS INVOICE PAYLOAD
