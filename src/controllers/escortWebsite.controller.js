@@ -1499,6 +1499,7 @@ export async function getEscortDetails(req, res) {
 // SUBMIT WEBSITE FOR ADMIN REVIEW
 // --------------------------------------------------
 
+
 export const submitWebsiteForReview = async (req, res) => {
   try {
     const userId = req.user?._id || req.user?.id;
@@ -1526,7 +1527,7 @@ export const submitWebsiteForReview = async (req, res) => {
       });
     }
 
-    // Validate website content
+    // 1. Validate website content
     if (!website.content?.displayName?.trim()) {
       return res.status(400).json({
         success: false,
@@ -1534,7 +1535,9 @@ export const submitWebsiteForReview = async (req, res) => {
       });
     }
 
-    if (Number(website.currentStep) < 5) {
+    // 2. Step 4 must at least be reached.
+    // Step 4 is considered complete after verifying successful payment.
+    if (Number(website.currentStep) < 4) {
       return res.status(400).json({
         success: false,
         message: "Please complete all website setup steps first.",
@@ -1542,6 +1545,7 @@ export const submitWebsiteForReview = async (req, res) => {
       });
     }
 
+    // 3. Validate domain
     if (
       website.domain?.type === "subdomain" &&
       !website.domain?.subdomain?.trim()
@@ -1560,31 +1564,40 @@ export const submitWebsiteForReview = async (req, res) => {
 
     const hasActivatedPlan = Boolean(website.plan?.activatedAt);
 
-    const isPlanExpired =
+    const isPlanExpired = Boolean(
       hasActivatedPlan &&
-      planEndDate &&
-      !Number.isNaN(planEndDate.getTime()) &&
-      planEndDate <= now;
+        planEndDate &&
+        !Number.isNaN(planEndDate.getTime()) &&
+        planEndDate <= now
+    );
+
+    // Common successful unused payment query conditions
+    const unusedPaymentCondition = {
+      userId,
+      websiteId: website._id,
+      paymentStatus: "finished",
+      $or: [
+        { paymentUsageStatus: "unused" },
+        {
+          paymentUsageStatus: { $exists: false },
+          activatedAt: null,
+        },
+      ],
+    };
 
     // =========================================
     // RENEWAL FLOW
-    // No second admin approval required.
     // =========================================
 
     if (isPlanExpired) {
-      const transaction = await WebsiteBuilderTransactionModel.findOne({
-        userId,
-        websiteId: website._id,
-        purpose: "renewal",
-        paymentStatus: "finished",
-        $or: [
-          { paymentUsageStatus: "unused" },
-          {
-            paymentUsageStatus: { $exists: false },
-            activatedAt: null,
-          },
-        ],
-      }).sort({ paidAt: -1, createdAt: -1 });
+      const transaction =
+        await WebsiteBuilderTransactionModel.findOne({
+          ...unusedPaymentCondition,
+          purpose: "renewal",
+        }).sort({
+          paidAt: -1,
+          createdAt: -1,
+        });
 
       if (!transaction) {
         return res.status(403).json({
@@ -1605,26 +1618,27 @@ export const submitWebsiteForReview = async (req, res) => {
         });
       }
 
-      // Do not consume payment here.
-      // Payment activation must happen only after successful deployment.
+      // Successful payment completes Step 4.
+      // Do not consume payment until final deployment succeeds.
+      website.currentStep = 5;
       website.deploymentStatus = "pending";
       website.deploymentError = "";
 
+      // Preserve existing renewal workflow.
       website.reviewStatus = "pending";
       website.reviewSubmittedAt = now;
-      website.currentStep = 5;
 
-      // Keep the previously approved review status.
-      // Renewal does not require another admin approval.
       await website.save();
 
       return res.status(200).json({
         success: true,
-        message: "Renewal payment verified. Website is ready for redeployment.",
+        message:
+          "Renewal payment verified. Website is ready for redeployment.",
         data: {
           websiteId: website._id,
           transactionId: transaction._id,
           purpose: "renewal",
+          currentStep: website.currentStep,
           reviewStatus: website.reviewStatus,
           deploymentStatus: website.deploymentStatus,
           requiresAdminApproval: false,
@@ -1635,7 +1649,6 @@ export const submitWebsiteForReview = async (req, res) => {
 
     // =========================================
     // INITIAL PURCHASE FLOW
-    // Admin approval required only first time.
     // =========================================
 
     if (website.reviewStatus === "pending") {
@@ -1659,26 +1672,27 @@ export const submitWebsiteForReview = async (req, res) => {
       });
     }
 
-    const transaction = await WebsiteBuilderTransactionModel.findOne({
-      userId,
-      websiteId: website._id,
-      purpose: "initial_purchase",
-      paymentStatus: "finished",
-      $or: [
-        { paymentUsageStatus: "unused" },
-        {
-          paymentUsageStatus: { $exists: false },
-          activatedAt: null,
-        },
-      ],
-    }).sort({ paidAt: -1, createdAt: -1 });
+    // Verify actual successful payment from transaction collection.
+    const transaction =
+      await WebsiteBuilderTransactionModel.findOne({
+        ...unusedPaymentCondition,
+        purpose: "initial_purchase",
+      }).sort({
+        paidAt: -1,
+        createdAt: -1,
+      });
 
     if (!transaction) {
       return res.status(403).json({
         success: false,
-        message: "A successful initial website builder payment is required.",
+        message:
+          "A successful initial website builder payment is required.",
       });
     }
+
+    // Step 4 payment verified. Save Step 5 in database.
+    // Payment remains unused until final deployment succeeds.
+    website.currentStep = 5;
 
     website.payment.status = "paid";
     website.payment.transactionId = String(transaction._id);
@@ -1696,8 +1710,6 @@ export const submitWebsiteForReview = async (req, res) => {
     website.deploymentError = "";
     website.deployedAt = null;
 
-    website.currentStep = 5;
-
     await website.save();
 
     return res.status(200).json({
@@ -1708,10 +1720,10 @@ export const submitWebsiteForReview = async (req, res) => {
         transactionId: transaction._id,
         purpose: "initial_purchase",
         status: website.status,
+        currentStep: website.currentStep,
         reviewStatus: website.reviewStatus,
         reviewSubmittedAt: website.reviewSubmittedAt,
         deploymentStatus: website.deploymentStatus,
-        currentStep: website.currentStep,
         requiresAdminApproval: true,
       },
     });
@@ -1721,7 +1733,10 @@ export const submitWebsiteForReview = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to submit website.",
-      error: process.env.NODE_ENV === "development" ? error.message : undefined,
+      error:
+        process.env.NODE_ENV === "development"
+          ? error.message
+          : undefined,
     });
   }
 };
