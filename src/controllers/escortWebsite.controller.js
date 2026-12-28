@@ -997,7 +997,7 @@ export const getMyWebsite = async (req, res) => {
   try {
     const userId = req.user?._id || req.user?.id;
 
-    if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
+    if (!userId) {
       return res.status(401).json({
         success: false,
         message: "Unauthorized user",
@@ -1018,131 +1018,25 @@ export const getMyWebsite = async (req, res) => {
       });
     }
 
-    // -----------------------------------------
-    // 1. FETCH WEBSITE-SPECIFIC TRANSACTIONS
-    // -----------------------------------------
-
-    const transactionFilter = {
-      userId,
-      websiteId: website._id,
-    };
-
-    const [
-      latestTransaction,
-      latestSuccessfulTransaction,
-      unusedSuccessfulTransaction,
-    ] = await Promise.all([
-      // Latest payment attempt, regardless of status.
-      WebsiteBuilderTransactionModel.findOne(transactionFilter)
-        .sort({ createdAt: -1 })
-        .select(
-          "orderId planId planSnapshot purpose paymentStatus paidAt activatedAt createdAt",
-        )
-        .lean(),
-
-      // Latest successfully paid transaction.
-      WebsiteBuilderTransactionModel.findOne({
-        ...transactionFilter,
-        paymentStatus: "finished",
-      })
-        .sort({ paidAt: -1, createdAt: -1 })
-        .select(
-          "orderId planId planSnapshot purpose paymentStatus paidAt activatedAt createdAt",
-        )
-        .lean(),
-
-      // Successful payment that has not been consumed by deployment.
-      WebsiteBuilderTransactionModel.findOne({
-        ...transactionFilter,
-        paymentStatus: "finished",
-        activatedAt: null,
-        purpose: {
-          $in: ["initial_purchase", "renewal"],
-        },
-      })
-        .sort({ paidAt: -1, createdAt: -1 })
-        .select(
-          "orderId planId planSnapshot purpose paymentStatus paidAt activatedAt createdAt",
-        )
-        .lean(),
-    ]);
-
-    // -----------------------------------------
-    // 2. PAYMENT STATUS
-    // -----------------------------------------
-
-    const paymentStatus = unusedSuccessfulTransaction ? "Active" : "Inactive";
-
-    // Keep actual gateway status separate from availability.
-    const transactionPaymentStatus =
-      latestTransaction?.paymentStatus || "pending";
-
-    // Used only for existing draft/payment lifecycle logic.
-    const lifecyclePaymentStatus =
-      transactionPaymentStatus === "finished"
-        ? "paid"
-        : transactionPaymentStatus;
-
-    // -----------------------------------------
-    // 3. CURRENT PLAN DETAILS
-    // -----------------------------------------
-
-    const currentPlanTransaction =
-      latestSuccessfulTransaction || latestTransaction;
-
-    const planSnapshot = currentPlanTransaction?.planSnapshot || null;
-    const websitePlan = website.plan || {};
-
-    const currentPlan = planSnapshot
-      ? {
-          planId: currentPlanTransaction.planId || null,
-          planKey: planSnapshot.planKey || "",
-          title: planSnapshot.title || "",
-          slug: planSnapshot.slug || "",
-          description: planSnapshot.description || "",
-          duration: planSnapshot.duration || null,
-          features: planSnapshot.features || [],
-          limits: planSnapshot.limits || {},
-          purpose: currentPlanTransaction.purpose || "",
-        }
-      : null;
-
-    // -----------------------------------------
-    // 4. PLAN DATES AND STATUS
-    // -----------------------------------------
-
-    const planStartDate =
-      websitePlan.activatedAt || currentPlanTransaction?.activatedAt || null;
-
-    const planEndDate = websitePlan.endDate || null;
-
     const now = new Date();
 
-    const validEndDate = planEndDate ? new Date(planEndDate) : null;
+    const planEndDate = website.plan?.endDate
+      ? new Date(website.plan.endDate)
+      : null;
+
+    const hasActivatedPlan = Boolean(website.plan?.activatedAt);
 
     const isPlanExpired =
-      Boolean(planStartDate) &&
-      Boolean(validEndDate) &&
-      !Number.isNaN(validEndDate.getTime()) &&
-      validEndDate <= now;
+      hasActivatedPlan &&
+      planEndDate &&
+      !Number.isNaN(planEndDate.getTime()) &&
+      planEndDate <= now;
 
-    let planStatus = "Not Purchased";
+    let websiteStatus = website.status;
+    let paymentStatus = website.payment?.status || "pending";
 
-    if (unusedSuccessfulTransaction && !planStartDate) {
-      planStatus = "Pending Activation";
-    } else if (planStartDate && isPlanExpired) {
-      planStatus = "Expired";
-    } else if (planStartDate && !isPlanExpired) {
-      planStatus = "Active";
-    } else if (latestSuccessfulTransaction) {
-      planStatus = "Pending Activation";
-    }
-
-    // -----------------------------------------
-    // 5. EXISTING WEBSITE LIFECYCLE LOGIC
-    // -----------------------------------------
-
-    const websiteStatus = website.status;
+    let reviewStatus = website.reviewStatus || "not_submitted";
+    let deploymentStatus = website.deploymentStatus || "not_started";
 
     let resumeStep = Math.min(Math.max(Number(website.currentStep) || 1, 1), 5);
 
@@ -1150,11 +1044,17 @@ export const getMyWebsite = async (req, res) => {
     let nextAction;
     let message;
 
-    const reviewStatus = website.reviewStatus || "not_submitted";
-    const deploymentStatus = website.deploymentStatus || "not_started";
+    // Expired plan: show renewal state.
+    // Hosting deactivation must be handled by expiry scheduler/service.
+    if (isPlanExpired) {
+      websiteType = "expired";
+      nextAction = "Renew Plan";
+      message =
+        "Your website plan has expired. Renew your plan to publish your website again.";
+    }
 
-    // Published website
-    if (websiteStatus === "published") {
+    // Published website with active plan
+    else if (websiteStatus === "published") {
       websiteType = "published";
       nextAction = "Manage Website";
       message = "Your website is live.";
@@ -1180,8 +1080,8 @@ export const getMyWebsite = async (req, res) => {
     // Deployment failed
     else if (deploymentStatus === "failed") {
       websiteType = "deployment_failed";
-      nextAction = "Contact Support";
-      message = "Website deployment failed. Please contact support.";
+      nextAction = "Retry Deployment";
+      message = "Website deployment failed. Please retry deployment.";
     }
 
     // Rejected by admin
@@ -1196,27 +1096,15 @@ export const getMyWebsite = async (req, res) => {
     else {
       websiteType = "draft";
 
-      if (
-        ["failed", "expired", "refunded", "wrong_amount"].includes(
-          lifecyclePaymentStatus,
-        )
-      ) {
+      if (paymentStatus === "failed" || paymentStatus === "expired") {
         resumeStep = 4;
         nextAction = "Retry Payment";
         message = "Your previous payment failed or expired. Please retry.";
-      } else if (
-        [
-          "pending",
-          "waiting",
-          "confirming",
-          "sending",
-          "partially_paid",
-        ].includes(lifecyclePaymentStatus)
-      ) {
+      } else if (paymentStatus === "pending") {
         resumeStep = 4;
         nextAction = "Continue Payment";
         message = "Your payment is pending.";
-      } else if (lifecyclePaymentStatus === "paid") {
+      } else if (paymentStatus === "paid") {
         nextAction =
           resumeStep === 5 ? "Continue to Preview" : "Continue Website Setup";
 
@@ -1227,10 +1115,6 @@ export const getMyWebsite = async (req, res) => {
       }
     }
 
-    // -----------------------------------------
-    // 6. RESPONSE
-    // -----------------------------------------
-
     return res.status(200).json({
       success: true,
       hasWebsite: true,
@@ -1240,32 +1124,16 @@ export const getMyWebsite = async (req, res) => {
       data: {
         website,
         websiteId: website._id,
-
-        // Website status
         status: websiteStatus,
-
-        // Payment details
         paymentStatus,
-        transactionPaymentStatus,
-        paymentAvailableForDeployment: Boolean(unusedSuccessfulTransaction),
-        paymentPaidAt: latestSuccessfulTransaction?.paidAt || null,
-
-        // Transaction details
-        transactionId: currentPlanTransaction?._id || null,
-        orderId: currentPlanTransaction?.orderId || null,
-
-        // Plan details
-        currentPlan,
-        planStatus,
-        planStartDate,
-        planEndDate,
-        isPlanExpired,
-
-        // Existing lifecycle details
         currentStep: website.currentStep,
         resumeStep,
         nextAction,
         message,
+
+        isPlanExpired: Boolean(isPlanExpired),
+        planStartDate: website.plan?.startDate || null,
+        planEndDate: website.plan?.endDate || null,
 
         reviewStatus,
         reviewSubmittedAt: website.reviewSubmittedAt,
