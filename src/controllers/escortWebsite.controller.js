@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import cloudinary from "../config/cloudinary.js";
 import EscortWebsiteModel from "../models/escortWebsiteModel.js";
 import WebsiteTemplateModel from "../models/WebsiteTemplate.js";
+import WebsiteBuilderTransactionModel from "../models/WebsiteBuilderTransactionModel.js";
 import EscortModel from "../models/escortModel.js";
 import { decrypt, encrypt } from "../utils/crypto.js";
 import { uploadFromCloudinary } from "../utils/uploadFromCloudinary.js";
@@ -235,6 +236,31 @@ export const saveStep3Content = async (req, res) => {
         return res.status(403).json({
           success: false,
           message: "Invalid website ID",
+        });
+      }
+
+      // A website currently waiting for admin review cannot be edited.
+      if (existingWebsite.reviewStatus === "pending") {
+        return res.status(409).json({
+          success: false,
+          message: "Your website is under review. Editing is currently locked.",
+          reviewStatus: existingWebsite.reviewStatus,
+        });
+      }
+
+      // An approved website that has not gone live yet must not be edited
+      // while its first deployment is pending/in progress.
+      // Once published, edits are allowed without submitting for admin review again.
+      if (
+        existingWebsite.reviewStatus === "approved" &&
+        existingWebsite.status !== "published"
+      ) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "Your website is approved and waiting for deployment. Editing is temporarily locked.",
+          reviewStatus: existingWebsite.reviewStatus,
+          deploymentStatus: existingWebsite.deploymentStatus,
         });
       }
 
@@ -857,6 +883,8 @@ export const saveStep3Content = async (req, res) => {
             content: mergedContent,
             seo: mergedSeo,
             currentStep: nextStep,
+            // Preserve review and deployment lifecycle fields on edits.
+            // Published websites remain published; drafts retain their review state.
           },
         },
         {
@@ -969,7 +997,7 @@ export const getMyWebsite = async (req, res) => {
   try {
     const userId = req.user?._id || req.user?.id;
 
-    if (!userId) {
+    if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
       return res.status(401).json({
         success: false,
         message: "Unauthorized user",
@@ -990,32 +1018,205 @@ export const getMyWebsite = async (req, res) => {
       });
     }
 
+    // -----------------------------------------
+    // 1. FETCH WEBSITE-SPECIFIC TRANSACTIONS
+    // -----------------------------------------
+
+    const transactionFilter = {
+      userId,
+      websiteId: website._id,
+    };
+
+    const [
+      latestTransaction,
+      latestSuccessfulTransaction,
+      unusedSuccessfulTransaction,
+    ] = await Promise.all([
+      // Latest payment attempt, regardless of status.
+      WebsiteBuilderTransactionModel.findOne(transactionFilter)
+        .sort({ createdAt: -1 })
+        .select(
+          "orderId planId planSnapshot purpose paymentStatus paidAt activatedAt createdAt",
+        )
+        .lean(),
+
+      // Latest successfully paid transaction.
+      WebsiteBuilderTransactionModel.findOne({
+        ...transactionFilter,
+        paymentStatus: "finished",
+      })
+        .sort({ paidAt: -1, createdAt: -1 })
+        .select(
+          "orderId planId planSnapshot purpose paymentStatus paidAt activatedAt createdAt",
+        )
+        .lean(),
+
+      // Successful payment that has not been consumed by deployment.
+      WebsiteBuilderTransactionModel.findOne({
+        ...transactionFilter,
+        paymentStatus: "finished",
+        activatedAt: null,
+        purpose: {
+          $in: ["initial_purchase", "renewal"],
+        },
+      })
+        .sort({ paidAt: -1, createdAt: -1 })
+        .select(
+          "orderId planId planSnapshot purpose paymentStatus paidAt activatedAt createdAt",
+        )
+        .lean(),
+    ]);
+
+    // -----------------------------------------
+    // 2. PAYMENT STATUS
+    // -----------------------------------------
+
+    const paymentStatus = unusedSuccessfulTransaction ? "Active" : "Inactive";
+
+    // Keep actual gateway status separate from availability.
+    const transactionPaymentStatus =
+      latestTransaction?.paymentStatus || "pending";
+
+    // Used only for existing draft/payment lifecycle logic.
+    const lifecyclePaymentStatus =
+      transactionPaymentStatus === "finished"
+        ? "paid"
+        : transactionPaymentStatus;
+
+    // -----------------------------------------
+    // 3. CURRENT PLAN DETAILS
+    // -----------------------------------------
+
+    const currentPlanTransaction =
+      latestSuccessfulTransaction || latestTransaction;
+
+    const planSnapshot = currentPlanTransaction?.planSnapshot || null;
+    const websitePlan = website.plan || {};
+
+    const currentPlan = planSnapshot
+      ? {
+          planId: currentPlanTransaction.planId || null,
+          planKey: planSnapshot.planKey || "",
+          title: planSnapshot.title || "",
+          slug: planSnapshot.slug || "",
+          description: planSnapshot.description || "",
+          duration: planSnapshot.duration || null,
+          features: planSnapshot.features || [],
+          limits: planSnapshot.limits || {},
+          purpose: currentPlanTransaction.purpose || "",
+        }
+      : null;
+
+    // -----------------------------------------
+    // 4. PLAN DATES AND STATUS
+    // -----------------------------------------
+
+    const planStartDate =
+      websitePlan.activatedAt || currentPlanTransaction?.activatedAt || null;
+
+    const planEndDate = websitePlan.endDate || null;
+
+    const now = new Date();
+
+    const validEndDate = planEndDate ? new Date(planEndDate) : null;
+
+    const isPlanExpired =
+      Boolean(planStartDate) &&
+      Boolean(validEndDate) &&
+      !Number.isNaN(validEndDate.getTime()) &&
+      validEndDate <= now;
+
+    let planStatus = "Not Purchased";
+
+    if (unusedSuccessfulTransaction && !planStartDate) {
+      planStatus = "Pending Activation";
+    } else if (planStartDate && isPlanExpired) {
+      planStatus = "Expired";
+    } else if (planStartDate && !isPlanExpired) {
+      planStatus = "Active";
+    } else if (latestSuccessfulTransaction) {
+      planStatus = "Pending Activation";
+    }
+
+    // -----------------------------------------
+    // 5. EXISTING WEBSITE LIFECYCLE LOGIC
+    // -----------------------------------------
+
     const websiteStatus = website.status;
-    const paymentStatus = website.payment?.status || "pending";
 
     let resumeStep = Math.min(Math.max(Number(website.currentStep) || 1, 1), 5);
+
     let websiteType;
     let nextAction;
     let message;
 
-    // Published Website
+    const reviewStatus = website.reviewStatus || "not_submitted";
+    const deploymentStatus = website.deploymentStatus || "not_started";
+
+    // Published website
     if (websiteStatus === "published") {
       websiteType = "published";
       nextAction = "Manage Website";
-      message = "Your website is published.";
-    } else {
-      // Draft Website
+      message = "Your website is live.";
+    }
+
+    // Waiting for admin review
+    else if (reviewStatus === "pending") {
+      websiteType = "under_review";
+      nextAction = "Wait for Review";
+      message = "Your website is waiting for admin approval.";
+    }
+
+    // Approved, deployment pending/in progress
+    else if (
+      reviewStatus === "approved" &&
+      ["pending", "deploying"].includes(deploymentStatus)
+    ) {
+      websiteType = "deploying";
+      nextAction = "Deployment in Progress";
+      message = "Your website is approved and deployment is in progress.";
+    }
+
+    // Deployment failed
+    else if (deploymentStatus === "failed") {
+      websiteType = "deployment_failed";
+      nextAction = "Contact Support";
+      message = "Website deployment failed. Please contact support.";
+    }
+
+    // Rejected by admin
+    else if (reviewStatus === "rejected") {
+      websiteType = "rejected";
+      nextAction = "Update Website";
+      message =
+        website.reviewRemarks || "Your website needs changes before approval.";
+    }
+
+    // Draft/payment flow
+    else {
       websiteType = "draft";
 
-      if (paymentStatus === "failed" || paymentStatus === "expired") {
+      if (
+        ["failed", "expired", "refunded", "wrong_amount"].includes(
+          lifecyclePaymentStatus,
+        )
+      ) {
         resumeStep = 4;
         nextAction = "Retry Payment";
         message = "Your previous payment failed or expired. Please retry.";
-      } else if (paymentStatus === "pending") {
+      } else if (
+        [
+          "pending",
+          "waiting",
+          "confirming",
+          "sending",
+          "partially_paid",
+        ].includes(lifecyclePaymentStatus)
+      ) {
         resumeStep = 4;
         nextAction = "Continue Payment";
         message = "Your payment is pending.";
-      } else if (paymentStatus === "paid") {
+      } else if (lifecyclePaymentStatus === "paid") {
         nextAction =
           resumeStep === 5 ? "Continue to Preview" : "Continue Website Setup";
 
@@ -1026,6 +1227,10 @@ export const getMyWebsite = async (req, res) => {
       }
     }
 
+    // -----------------------------------------
+    // 6. RESPONSE
+    // -----------------------------------------
+
     return res.status(200).json({
       success: true,
       hasWebsite: true,
@@ -1035,12 +1240,40 @@ export const getMyWebsite = async (req, res) => {
       data: {
         website,
         websiteId: website._id,
+
+        // Website status
         status: websiteStatus,
+
+        // Payment details
         paymentStatus,
+        transactionPaymentStatus,
+        paymentAvailableForDeployment: Boolean(unusedSuccessfulTransaction),
+        paymentPaidAt: latestSuccessfulTransaction?.paidAt || null,
+
+        // Transaction details
+        transactionId: currentPlanTransaction?._id || null,
+        orderId: currentPlanTransaction?.orderId || null,
+
+        // Plan details
+        currentPlan,
+        planStatus,
+        planStartDate,
+        planEndDate,
+        isPlanExpired,
+
+        // Existing lifecycle details
         currentStep: website.currentStep,
         resumeStep,
         nextAction,
         message,
+
+        reviewStatus,
+        reviewSubmittedAt: website.reviewSubmittedAt,
+        reviewRemarks: website.reviewRemarks,
+
+        deploymentStatus,
+        deploymentError: website.deploymentError,
+        deployedAt: website.deployedAt,
       },
     });
   } catch (error) {
@@ -1049,7 +1282,7 @@ export const getMyWebsite = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to fetch your website",
-      error: error.message,
+      error: process.env.NODE_ENV === "development" ? error.message : undefined,
     });
   }
 };
@@ -1200,3 +1433,218 @@ export async function getEscortDetails(req, res) {
     });
   }
 }
+
+// --------------------------------------------------
+// SUBMIT WEBSITE FOR ADMIN REVIEW
+// --------------------------------------------------
+
+export const submitWebsiteForReview = async (req, res) => {
+  try {
+    const userId = req.user?._id || req.user?.id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized user",
+      });
+    }
+
+    const website = await EscortWebsiteModel.findOne({ userId });
+
+    if (!website) {
+      return res.status(404).json({
+        success: false,
+        message: "Website not found.",
+      });
+    }
+
+    if (website.status === "suspended") {
+      return res.status(403).json({
+        success: false,
+        message: "Suspended websites cannot be submitted.",
+      });
+    }
+
+    // Validate website content
+    if (!website.content?.displayName?.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "Website display name is required.",
+      });
+    }
+
+    if (Number(website.currentStep) < 5) {
+      return res.status(400).json({
+        success: false,
+        message: "Please complete all website setup steps first.",
+        currentStep: website.currentStep,
+      });
+    }
+
+    if (
+      website.domain?.type === "subdomain" &&
+      !website.domain?.subdomain?.trim()
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Please select a website subdomain first.",
+      });
+    }
+
+    const now = new Date();
+
+    const planEndDate = website.plan?.endDate
+      ? new Date(website.plan.endDate)
+      : null;
+
+    const hasActivatedPlan = Boolean(website.plan?.activatedAt);
+
+    const isPlanExpired =
+      hasActivatedPlan &&
+      planEndDate &&
+      !Number.isNaN(planEndDate.getTime()) &&
+      planEndDate <= now;
+
+    // =========================================
+    // RENEWAL FLOW
+    // No second admin approval required.
+    // =========================================
+
+    if (isPlanExpired) {
+      const transaction = await WebsiteBuilderTransactionModel.findOne({
+        userId,
+        websiteId: website._id,
+        purpose: "renewal",
+        paymentStatus: "finished",
+        activatedAt: null,
+      }).sort({ paidAt: -1 });
+
+      if (!transaction) {
+        return res.status(403).json({
+          success: false,
+          message:
+            "A new successful renewal payment is required before deployment.",
+        });
+      }
+
+      if (
+        website.deploymentStatus === "pending" ||
+        website.deploymentStatus === "deploying"
+      ) {
+        return res.status(409).json({
+          success: false,
+          message: "Website deployment is already in progress.",
+          deploymentStatus: website.deploymentStatus,
+        });
+      }
+
+      // Do not consume payment here.
+      // Payment activation must happen only after successful deployment.
+      website.deploymentStatus = "pending";
+      website.deploymentError = "";
+
+      // Keep the previously approved review status.
+      // Renewal does not require another admin approval.
+      await website.save();
+
+      return res.status(200).json({
+        success: true,
+        message: "Renewal payment verified. Website is ready for redeployment.",
+        data: {
+          websiteId: website._id,
+          transactionId: transaction._id,
+          purpose: "renewal",
+          reviewStatus: website.reviewStatus,
+          deploymentStatus: website.deploymentStatus,
+          requiresAdminApproval: false,
+          requiresDeployment: true,
+        },
+      });
+    }
+
+    // =========================================
+    // INITIAL PURCHASE FLOW
+    // Admin approval required only first time.
+    // =========================================
+
+    if (website.reviewStatus === "pending") {
+      return res.status(409).json({
+        success: false,
+        message: "Your website is already submitted for review.",
+      });
+    }
+
+    if (website.reviewStatus === "approved") {
+      return res.status(409).json({
+        success: false,
+        message: "Your website is already approved.",
+      });
+    }
+
+    if (website.status === "published") {
+      return res.status(409).json({
+        success: false,
+        message: "Your website is already published.",
+      });
+    }
+
+    const transaction = await WebsiteBuilderTransactionModel.findOne({
+      userId,
+      websiteId: website._id,
+      purpose: "initial_purchase",
+      paymentStatus: "finished",
+      activatedAt: null,
+    }).sort({ paidAt: -1 });
+
+    if (!transaction) {
+      return res.status(403).json({
+        success: false,
+        message: "A successful initial website builder payment is required.",
+      });
+    }
+
+    website.payment.status = "paid";
+    website.payment.transactionId = String(transaction._id);
+    website.payment.provider = "NOWPayments";
+    website.payment.paidAt = transaction.paidAt || now;
+
+    website.reviewStatus = "pending";
+    website.reviewSubmittedAt = now;
+    website.reviewedBy = null;
+    website.reviewedAt = null;
+    website.reviewRemarks = "";
+
+    website.deploymentStatus = "not_started";
+    website.deploymentId = "";
+    website.deploymentError = "";
+    website.deployedAt = null;
+
+    website.currentStep = 5;
+
+    await website.save();
+
+    return res.status(200).json({
+      success: true,
+      message: "Website submitted successfully for admin review.",
+      data: {
+        websiteId: website._id,
+        transactionId: transaction._id,
+        purpose: "initial_purchase",
+        status: website.status,
+        reviewStatus: website.reviewStatus,
+        reviewSubmittedAt: website.reviewSubmittedAt,
+        deploymentStatus: website.deploymentStatus,
+        currentStep: website.currentStep,
+        requiresAdminApproval: true,
+      },
+    });
+  } catch (error) {
+    console.error("submitWebsiteForReview error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to submit website.",
+      error: process.env.NODE_ENV === "development" ? error.message : undefined,
+    });
+  }
+};

@@ -179,6 +179,21 @@ const websiteBuilderTransactionSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.Mixed,
       default: null,
     },
+    
+    websiteId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "EscortWebsite",
+    },
+
+    purpose: {
+      type: String,
+      enum: ["initial_purchase", "renewal"],
+    },
+
+    activatedAt: {
+      type: Date,
+      default: null,
+    },
   },
   {
     timestamps: true,

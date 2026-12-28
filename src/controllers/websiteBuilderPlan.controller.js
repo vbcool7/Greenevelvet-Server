@@ -4,6 +4,7 @@ import axios from "axios";
 import EscortModel from "../models/escortModel.js";
 import WebsiteBuilderPlanModel from "../models/websiteBuilderPlan.model.js";
 import WebsiteBuilderTransactionModel from "../models/WebsiteBuilderTransactionModel.js";
+import EscortWebsiteModel from "../models/escortWebsiteModel.js";
 
 // Update existing plan
 export const updateWebsiteBuilderPlan = async (req, res) => {
@@ -167,6 +168,10 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
   let userId = null;
   let planId = null;
   let normalizedKey = null;
+  let website = null;
+  let purpose = request?.body?.purpose;
+
+  const requestedWebsiteId = request?.body?.websiteId;
 
   try {
     userId = request?.user?._id;
@@ -192,6 +197,85 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
       });
     }
 
+    if (
+      typeof purpose !== "undefined" &&
+      !["initial_purchase", "renewal"].includes(purpose)
+    ) {
+      return response.status(400).json({
+        success: false,
+        error: true,
+        message: "Invalid payment purpose.",
+      });
+    }
+
+    if (
+      requestedWebsiteId &&
+      !mongoose.Types.ObjectId.isValid(requestedWebsiteId)
+    ) {
+      return response.status(400).json({
+        success: false,
+        error: true,
+        message: "Invalid website ID.",
+      });
+    }
+
+    // -----------------------------------------
+    // 2. FIND USER WEBSITE
+    // -----------------------------------------
+
+    website = await EscortWebsiteModel.findOne({ userId }).lean();
+
+    if (
+      requestedWebsiteId &&
+      (!website || String(website._id) !== String(requestedWebsiteId))
+    ) {
+      return response.status(404).json({
+        success: false,
+        error: true,
+        message: "Website not found.",
+      });
+    }
+
+    // Backward compatibility with current frontend.
+    purpose =
+      purpose || (website?.plan?.activatedAt ? "renewal" : "initial_purchase");
+
+    // -----------------------------------------
+    // 3. VALIDATE PAYMENT PURPOSE
+    // -----------------------------------------
+
+    if (purpose === "renewal") {
+      const planEndDate = website?.plan?.endDate
+        ? new Date(website.plan.endDate)
+        : null;
+
+      if (
+        !website ||
+        !website.plan?.activatedAt ||
+        !planEndDate ||
+        Number.isNaN(planEndDate.getTime()) ||
+        planEndDate > new Date()
+      ) {
+        return response.status(409).json({
+          success: false,
+          error: true,
+          message: "Website is not eligible for renewal yet.",
+        });
+      }
+    }
+
+    if (purpose === "initial_purchase" && website?.plan?.activatedAt) {
+      return response.status(409).json({
+        success: false,
+        error: true,
+        message: "This website already has an activated plan.",
+      });
+    }
+
+    // -----------------------------------------
+    // 4. IDEMPOTENCY KEY VALIDATION
+    // -----------------------------------------
+
     const idempotencyKey = request.headers["idempotency-key"];
 
     if (
@@ -209,7 +293,7 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     normalizedKey = idempotencyKey.trim();
 
     // -----------------------------------------
-    // 2. CHECK EXISTING TRANSACTION
+    // 5. CHECK EXISTING TRANSACTION
     // -----------------------------------------
 
     const existingAttempt = await WebsiteBuilderTransactionModel.findOne({
@@ -218,11 +302,23 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     });
 
     const sendExistingAttempt = (attempt) => {
-      if (attempt.planId.toString() !== planId.toString()) {
+      if (String(attempt.planId) !== String(planId)) {
         return response.status(409).json({
           success: false,
           error: true,
           message: "Idempotency key was already used for another plan.",
+        });
+      }
+
+      if (
+        String(attempt.websiteId || "") !== String(website?._id || "") ||
+        attempt.purpose !== purpose
+      ) {
+        return response.status(409).json({
+          success: false,
+          error: true,
+          message:
+            "Idempotency key was already used for another website or payment purpose.",
         });
       }
 
@@ -268,7 +364,7 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     }
 
     // -----------------------------------------
-    // 3. CHECK ESCORT AND PLAN
+    // 6. CHECK ESCORT AND PLAN
     // -----------------------------------------
 
     const [escort, plan] = await Promise.all([
@@ -301,10 +397,11 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     }
 
     // -----------------------------------------
-    // 4. VALIDATE PURCHASE PRICE
+    // 7. VALIDATE PURCHASE PRICE
     // -----------------------------------------
 
     const planPrice = Number(plan.pricing?.discountedPrice);
+
     const planCurrency = String(plan.pricing?.currency || "AUD").toUpperCase();
 
     if (!Number.isFinite(planPrice) || planPrice <= 0) {
@@ -324,7 +421,7 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     }
 
     // -----------------------------------------
-    // 5. CHECK NOWPAYMENTS CONFIGURATION
+    // 8. CHECK NOWPAYMENTS CONFIGURATION
     // -----------------------------------------
 
     if (
@@ -344,7 +441,7 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     }
 
     // -----------------------------------------
-    // 6. CREATE ORDER ID
+    // 9. CREATE ORDER ID AND URLS
     // -----------------------------------------
 
     const orderId = `WB_${crypto.randomUUID()}`;
@@ -362,8 +459,9 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
 
     cancelUrl.searchParams.set("payment", "cancel");
     cancelUrl.searchParams.set("orderId", orderId);
+
     // -----------------------------------------
-    // 7. CREATE TRANSACTION BEFORE INVOICE
+    // 10. CREATE TRANSACTION BEFORE INVOICE
     // -----------------------------------------
 
     transaction = await WebsiteBuilderTransactionModel.create({
@@ -375,11 +473,14 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
         title: plan.title,
         slug: plan.slug,
         description: plan.description,
+
         duration: {
           value: plan.duration.value,
           unit: plan.duration.unit,
         },
+
         features: plan.features || [],
+
         limits: {
           pages: plan.limits?.pages ?? 0,
           templates: plan.limits?.templates ?? 0,
@@ -387,6 +488,9 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
           customDomain: plan.limits?.customDomain ?? false,
         },
       },
+
+      websiteId: website?._id || null,
+      purpose,
 
       orderId,
       idempotencyKey: normalizedKey,
@@ -399,10 +503,11 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     });
 
     successUrl.searchParams.set("transactionId", String(transaction._id));
+
     cancelUrl.searchParams.set("transactionId", String(transaction._id));
 
     // -----------------------------------------
-    // 8. NOWPAYMENTS INVOICE PAYLOAD
+    // 11. NOWPAYMENTS INVOICE PAYLOAD
     // -----------------------------------------
 
     const paymentData = {
@@ -416,7 +521,7 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     };
 
     // -----------------------------------------
-    // 9. CREATE NOWPAYMENTS INVOICE
+    // 12. CREATE NOWPAYMENTS INVOICE
     // -----------------------------------------
 
     let nowPaymentRes;
@@ -484,10 +589,11 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     }
 
     // -----------------------------------------
-    // 10. VALIDATE INVOICE RESPONSE
+    // 13. VALIDATE INVOICE RESPONSE
     // -----------------------------------------
 
     const paymentUrl = nowPaymentRes.data?.invoice_url;
+
     const invoiceId = nowPaymentRes.data?.id;
 
     if (!paymentUrl || !invoiceId) {
@@ -512,7 +618,7 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     }
 
     // -----------------------------------------
-    // 11. SAVE INVOICE DETAILS
+    // 14. SAVE INVOICE DETAILS
     // -----------------------------------------
 
     const updatedTransaction =
@@ -528,9 +634,7 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
             invoiceCreationStatus: "created",
           },
         },
-        {
-          new: true,
-        },
+        { new: true },
       );
 
     if (!updatedTransaction) {
@@ -545,7 +649,7 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     }
 
     // -----------------------------------------
-    // 12. SUCCESS RESPONSE
+    // 15. SUCCESS RESPONSE
     // -----------------------------------------
 
     return response.status(200).json({
@@ -567,7 +671,7 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     );
 
     // -----------------------------------------
-    // HANDLE UNEXPECTED ERROR
+    // 16. HANDLE UNEXPECTED ERROR
     // -----------------------------------------
 
     if (transaction?._id) {
@@ -592,50 +696,70 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
     }
 
     // -----------------------------------------
-    // HANDLE DUPLICATE KEY RACE
+    // 17. HANDLE DUPLICATE KEY RACE
     // -----------------------------------------
 
     if (error?.code === 11000 && userId && normalizedKey) {
-      const existingAttempt = await WebsiteBuilderTransactionModel.findOne({
-        userId,
-        idempotencyKey: normalizedKey,
-      });
+      try {
+        const existingAttempt = await WebsiteBuilderTransactionModel.findOne({
+          userId,
+          idempotencyKey: normalizedKey,
+        });
 
-      if (existingAttempt) {
-        if (existingAttempt.planId.toString() !== planId.toString()) {
-          return response.status(409).json({
-            success: false,
-            error: true,
-            message: "Idempotency key was already used for another plan.",
-          });
-        }
+        if (existingAttempt) {
+          if (String(existingAttempt.planId) !== String(planId)) {
+            return response.status(409).json({
+              success: false,
+              error: true,
+              message: "Idempotency key was already used for another plan.",
+            });
+          }
 
-        if (
-          existingAttempt.invoiceCreationStatus === "created" &&
-          existingAttempt.invoiceUrl
-        ) {
-          return response.status(200).json({
+          if (
+            String(existingAttempt.websiteId || "") !==
+              String(website?._id || "") ||
+            existingAttempt.purpose !== purpose
+          ) {
+            return response.status(409).json({
+              success: false,
+              error: true,
+              message:
+                "Idempotency key was already used for another website or payment purpose.",
+            });
+          }
+
+          if (
+            existingAttempt.invoiceCreationStatus === "created" &&
+            existingAttempt.invoiceUrl
+          ) {
+            return response.status(200).json({
+              success: true,
+              error: false,
+              type: "invoice_created",
+              message: "Invoice already created.",
+              transactionId: existingAttempt._id,
+              orderId: existingAttempt.orderId,
+              nowPaymentsInvoiceId: existingAttempt.nowPaymentInvoiceId,
+              paymentUrl: existingAttempt.invoiceUrl,
+              amount: existingAttempt.priceAmount,
+              currency: existingAttempt.priceCurrency,
+            });
+          }
+
+          return response.status(202).json({
             success: true,
             error: false,
-            type: "invoice_created",
-            message: "Invoice already created.",
+            type: "payment_creation_pending",
+            message: "Payment attempt is being processed.",
             transactionId: existingAttempt._id,
             orderId: existingAttempt.orderId,
-            nowPaymentsInvoiceId: existingAttempt.nowPaymentInvoiceId,
-            paymentUrl: existingAttempt.invoiceUrl,
-            amount: existingAttempt.priceAmount,
-            currency: existingAttempt.priceCurrency,
           });
         }
-
-        return response.status(202).json({
-          success: true,
-          error: false,
-          type: "payment_creation_pending",
-          message: "Payment attempt is being processed.",
-          transactionId: existingAttempt._id,
-          orderId: existingAttempt.orderId,
-        });
+      } catch (duplicateError) {
+        console.error(
+          "DUPLICATE TRANSACTION LOOKUP ERROR:",
+          duplicateError.message,
+        );
       }
     }
 
@@ -791,14 +915,14 @@ const verifyWebsiteBuilderNowPaymentsSignature = (rawBody, signature) => {
     }
 
     console.log("WEBHOOK DEBUG:", {
-  isBuffer: Buffer.isBuffer(rawBody),
-  signatureReceived: !!signature,
-  signatureLength: signature?.length,
-  rawBody: rawBody?.toString("utf8"),
-  sortedPayload: sortedPayload,
-  expectedLength: expectedSignature.length,
-  receivedLength: signature?.trim().length,
-});
+      isBuffer: Buffer.isBuffer(rawBody),
+      signatureReceived: !!signature,
+      signatureLength: signature?.length,
+      rawBody: rawBody?.toString("utf8"),
+      sortedPayload: sortedPayload,
+      expectedLength: expectedSignature.length,
+      receivedLength: signature?.trim().length,
+    });
 
     return crypto.timingSafeEqual(received, expected);
   } catch (error) {
@@ -846,12 +970,11 @@ export const websiteBuilderNowPaymentsWebhook = async (request, response) => {
     );
 
     console.log("WEBHOOK SIGNATURE DEBUG:", {
-  isBuffer: Buffer.isBuffer(request.body),
-  body: request.body?.toString("utf8"),
-  signatureExists: !!request.headers["x-nowpayments-sig"],
-  signatureLength:
-    request.headers["x-nowpayments-sig"]?.length,
-});
+      isBuffer: Buffer.isBuffer(request.body),
+      body: request.body?.toString("utf8"),
+      signatureExists: !!request.headers["x-nowpayments-sig"],
+      signatureLength: request.headers["x-nowpayments-sig"]?.length,
+    });
 
     if (!isValidSignature) {
       console.log("WEBSITE BUILDER WEBHOOK: Invalid IPN signature");
@@ -1142,13 +1265,34 @@ export const getMyPurchasedWebsiteBuilderPlan = async (request, response) => {
       });
     }
 
+    const website = await EscortWebsiteModel.findOne({
+      userId,
+    })
+      .select("_id plan status reviewStatus deploymentStatus")
+      .lean();
+
+    if (!website) {
+      return response.status(200).json({
+        success: true,
+        error: false,
+        message: "No website found.",
+        data: null,
+      });
+    }
+
+    // Only an unused successful payment can be activated.
     const transaction = await WebsiteBuilderTransactionModel.findOne({
       userId,
+      websiteId: website._id,
       paymentStatus: "finished",
+      activatedAt: null,
+      purpose: {
+        $in: ["initial_purchase", "renewal"],
+      },
     })
-      .sort({ paidAt: -1 })
+      .sort({ paidAt: -1, createdAt: -1 })
       .select(
-        "orderId planId planSnapshot priceAmount priceCurrency paymentStatus paidAt createdAt",
+        "orderId websiteId purpose planId planSnapshot priceAmount priceCurrency paymentStatus paidAt activatedAt createdAt",
       )
       .lean();
 
@@ -1156,8 +1300,8 @@ export const getMyPurchasedWebsiteBuilderPlan = async (request, response) => {
       success: true,
       error: false,
       message: transaction
-        ? "Purchased plan fetched successfully."
-        : "No purchased plan found.",
+        ? "Unused purchased plan fetched successfully."
+        : "No unused purchased plan found.",
       data: transaction,
     });
   } catch (error) {

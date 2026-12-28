@@ -5,6 +5,7 @@ import {
   getEscortDetails,
   getMyWebsite,
   saveStep3Content,
+  submitWebsiteForReview,
 } from "../controllers/escortWebsite.controller.js";
 
 const erscortWebsiteRouter = Router();
@@ -31,6 +32,12 @@ erscortWebsiteRouter.post(
     { name: "destinationImages", maxCount: 15 },
   ]),
   saveStep3Content,
+);
+
+erscortWebsiteRouter.post(
+  "/submit-for-review",
+  protect(["Escort"]),
+  submitWebsiteForReview,
 );
 
 export default erscortWebsiteRouter;

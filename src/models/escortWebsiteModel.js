@@ -119,17 +119,20 @@ const escortWebsiteSchema = new mongoose.Schema(
       unique: true,
       index: true,
     },
+
     templateId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "WebsiteTemplate",
       required: true,
     },
+
     templateCode: {
       type: String,
       required: true,
       trim: true,
-      lowercase: true, // e.g., "l1_v1", "l2_v3", "l4_v12"
+      lowercase: true,
     },
+
     layoutKey: {
       type: String,
       required: true,
@@ -138,13 +141,13 @@ const escortWebsiteSchema = new mongoose.Schema(
       index: true,
     },
 
-    // 2. Step 2: Customized Theme (Aligned with WebsiteTemplate.themeConfig)
+    // 2. Step 2: Customized Theme
     customTheme: {
       type: mongoose.Schema.Types.Mixed,
       default: {},
     },
 
-    // 3. Step 3: Website Content (Mapped to sampleTemplateData)
+    // 3. Step 3: Website Content
     content: {
       displayName: { type: String, required: true, trim: true },
       tagline: { type: String, default: "", trim: true },
@@ -156,18 +159,22 @@ const escortWebsiteSchema = new mongoose.Schema(
         url: { type: String, default: "", trim: true },
         public_id: { type: String, default: "", trim: true },
       },
+
       heroImage: {
         url: { type: String, default: "", trim: true },
         public_id: { type: String, default: "", trim: true },
       },
+
       secondaryImage: {
         url: { type: String, default: "", trim: true },
         public_id: { type: String, default: "", trim: true },
       },
+
       profileImage: {
         url: { type: String, default: "", trim: true },
         public_id: { type: String, default: "", trim: true },
       },
+
       shortAbout: { type: String, default: "", trim: true },
       about: { type: String, default: "", trim: true },
 
@@ -176,6 +183,7 @@ const escortWebsiteSchema = new mongoose.Schema(
       height: { type: String, default: "", trim: true },
       dressSize: { type: String, default: "", trim: true },
       ethnicity: { type: String, default: "", trim: true },
+
       language: {
         type: [String],
         default: [],
@@ -241,23 +249,44 @@ const escortWebsiteSchema = new mongoose.Schema(
         ref: "WebsitePlan",
         default: null,
       },
+
       planName: {
         type: String,
         default: "",
       },
+
       billingCycle: {
         type: String,
         enum: ["monthly", "yearly", ""],
         default: "",
       },
+
       pricePaid: {
         type: Number,
         default: 0,
       },
+
       currency: {
         type: String,
         default: "AUD",
       },
+      startDate: {
+        type: Date,
+        default: null,
+      },
+      endDate: {
+        type: Date,
+        default: null,
+      },
+      activatedAt: {
+        type: Date,
+        default: null,
+      },
+      expiredAt: {
+        type: Date,
+        default: null,
+      },
+
       features: {
         canChangeTemplate: { type: Boolean, default: false },
         canCustomizeTheme: { type: Boolean, default: false },
@@ -271,6 +300,7 @@ const escortWebsiteSchema = new mongoose.Schema(
         enum: ["pending", "paid", "failed", "expired"],
         default: "pending",
       },
+
       transactionId: { type: String, default: "" },
       provider: { type: String, default: "" },
       paidAt: { type: Date, default: null },
@@ -283,20 +313,24 @@ const escortWebsiteSchema = new mongoose.Schema(
           type: String,
           default: "",
         },
+
         amount: {
           type: Number,
           required: true,
         },
+
         status: {
           type: String,
           enum: ["pending", "paid", "failed", "expired"],
           default: "pending",
         },
+
         purpose: {
           type: String,
-          enum: ["initial_purchase", "plan_upgrade"],
+          enum: ["initial_purchase", "renewal", "plan_upgrade"],
           required: true,
         },
+
         createdAt: {
           type: Date,
           default: Date.now,
@@ -311,6 +345,7 @@ const escortWebsiteSchema = new mongoose.Schema(
         enum: ["subdomain", "custom"],
         default: "subdomain",
       },
+
       subdomain: {
         type: String,
         lowercase: true,
@@ -318,6 +353,7 @@ const escortWebsiteSchema = new mongoose.Schema(
         unique: true,
         sparse: true,
       },
+
       customDomain: {
         type: String,
         lowercase: true,
@@ -325,7 +361,9 @@ const escortWebsiteSchema = new mongoose.Schema(
         unique: true,
         sparse: true,
       },
+
       dnsVerified: { type: Boolean, default: false },
+
       sslStatus: {
         type: String,
         enum: ["none", "pending", "active"],
@@ -336,34 +374,116 @@ const escortWebsiteSchema = new mongoose.Schema(
     seo: {
       metaTitle: { type: String, default: "", trim: true },
       metaDescription: { type: String, default: "", trim: true },
+
       ogImage: {
         url: { type: String, default: "", trim: true },
         public_id: { type: String, default: "", trim: true },
       },
     },
 
-    // 6. Lifecycle & Wizard Progress
+    // 6. Lifecycle, Admin Review & Publishing
     status: {
       type: String,
       enum: ["draft", "published", "unpublished", "suspended"],
       default: "draft",
       index: true,
     },
+
+    // Admin review workflow
+    reviewStatus: {
+      type: String,
+      enum: ["not_submitted", "pending", "approved", "rejected"],
+      default: "not_submitted",
+      index: true,
+    },
+
+    reviewSubmittedAt: {
+      type: Date,
+      default: null,
+    },
+
+    reviewedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+
+    reviewedAt: {
+      type: Date,
+      default: null,
+    },
+
+    reviewRemarks: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+
+    // Deployment workflow
+    deploymentStatus: {
+      type: String,
+      enum: ["not_started", "pending", "deploying", "deployed", "failed"],
+      default: "not_started",
+      index: true,
+    },
+
+    deploymentId: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+
+    deploymentError: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+
+    deployedAt: {
+      type: Date,
+      default: null,
+    },
+
+    // Publishing details
+    publishedAt: {
+      type: Date,
+      default: null,
+    },
+
+    publishedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+
+    // Website builder progress
     currentStep: {
       type: Number,
       default: 3,
       min: 1,
       max: 5,
     },
-    publishedAt: {
-      type: Date,
-      default: null,
-    },
   },
   {
     timestamps: true,
   },
 );
+
+// Admin review queue
+escortWebsiteSchema.index({
+  reviewStatus: 1,
+  reviewSubmittedAt: -1,
+});
+
+// Deployment and publishing queries
+escortWebsiteSchema.index({
+  deploymentStatus: 1,
+  status: 1,
+});
+
+// Plan expiry lookup
+escortWebsiteSchema.index({
+  "plan.endDate": 1,
+  status: 1,
+});
 
 const EscortWebsiteModel = mongoose.model("EscortWebsite", escortWebsiteSchema);
 
