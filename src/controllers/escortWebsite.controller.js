@@ -1499,10 +1499,10 @@ export async function getEscortDetails(req, res) {
 // SUBMIT WEBSITE FOR ADMIN REVIEW
 // --------------------------------------------------
 
-
 export const submitWebsiteForReview = async (req, res) => {
   try {
     const userId = req.user?._id || req.user?.id;
+    const { domain } = req.body;
 
     if (!userId) {
       return res.status(401).json({
@@ -1546,15 +1546,31 @@ export const submitWebsiteForReview = async (req, res) => {
     }
 
     // 3. Validate domain
+    const submittedSubdomain =
+      typeof domain?.subdomain === "string"
+        ? domain.subdomain.trim().toLowerCase()
+        : website.domain?.subdomain?.trim().toLowerCase() || "";
+
     if (
-      website.domain?.type === "subdomain" &&
-      !website.domain?.subdomain?.trim()
+      !submittedSubdomain ||
+      submittedSubdomain.length < 3 ||
+      submittedSubdomain.length > 63 ||
+      !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(submittedSubdomain)
     ) {
       return res.status(400).json({
         success: false,
-        message: "Please select a website subdomain first.",
+        message: "Please enter a valid website subdomain.",
       });
     }
+
+    // Save selected subdomain before submission
+    website.domain = {
+      ...(website.domain?.toObject?.() || website.domain || {}),
+      type: "subdomain",
+      subdomain: submittedSubdomain,
+      dnsVerified: false,
+      sslStatus: "none",
+    };
 
     const now = new Date();
 
@@ -1566,9 +1582,9 @@ export const submitWebsiteForReview = async (req, res) => {
 
     const isPlanExpired = Boolean(
       hasActivatedPlan &&
-        planEndDate &&
-        !Number.isNaN(planEndDate.getTime()) &&
-        planEndDate <= now
+      planEndDate &&
+      !Number.isNaN(planEndDate.getTime()) &&
+      planEndDate <= now,
     );
 
     // Common successful unused payment query conditions
@@ -1590,14 +1606,13 @@ export const submitWebsiteForReview = async (req, res) => {
     // =========================================
 
     if (isPlanExpired) {
-      const transaction =
-        await WebsiteBuilderTransactionModel.findOne({
-          ...unusedPaymentCondition,
-          purpose: "renewal",
-        }).sort({
-          paidAt: -1,
-          createdAt: -1,
-        });
+      const transaction = await WebsiteBuilderTransactionModel.findOne({
+        ...unusedPaymentCondition,
+        purpose: "renewal",
+      }).sort({
+        paidAt: -1,
+        createdAt: -1,
+      });
 
       if (!transaction) {
         return res.status(403).json({
@@ -1632,8 +1647,7 @@ export const submitWebsiteForReview = async (req, res) => {
 
       return res.status(200).json({
         success: true,
-        message:
-          "Renewal payment verified. Website is ready for redeployment.",
+        message: "Renewal payment verified. Website is ready for redeployment.",
         data: {
           websiteId: website._id,
           transactionId: transaction._id,
@@ -1673,20 +1687,18 @@ export const submitWebsiteForReview = async (req, res) => {
     }
 
     // Verify actual successful payment from transaction collection.
-    const transaction =
-      await WebsiteBuilderTransactionModel.findOne({
-        ...unusedPaymentCondition,
-        purpose: "initial_purchase",
-      }).sort({
-        paidAt: -1,
-        createdAt: -1,
-      });
+    const transaction = await WebsiteBuilderTransactionModel.findOne({
+      ...unusedPaymentCondition,
+      purpose: "initial_purchase",
+    }).sort({
+      paidAt: -1,
+      createdAt: -1,
+    });
 
     if (!transaction) {
       return res.status(403).json({
         success: false,
-        message:
-          "A successful initial website builder payment is required.",
+        message: "A successful initial website builder payment is required.",
       });
     }
 
@@ -1733,10 +1745,7 @@ export const submitWebsiteForReview = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to submit website.",
-      error:
-        process.env.NODE_ENV === "development"
-          ? error.message
-          : undefined,
+      error: process.env.NODE_ENV === "development" ? error.message : undefined,
     });
   }
 };
