@@ -147,7 +147,7 @@ const websiteBuilderTransactionSchema = new mongoose.Schema(
       trim: true,
     },
 
-    // Payment Status
+    // Gateway Payment Status
     paymentStatus: {
       type: String,
       enum: [
@@ -168,28 +168,48 @@ const websiteBuilderTransactionSchema = new mongoose.Schema(
       index: true,
     },
 
-    // Payment Timestamps
+    // Payment Timestamp
     paidAt: {
       type: Date,
       default: null,
     },
 
-    // Optional Provider Response Details
+    // Provider Response
     paymentResponse: {
       type: mongoose.Schema.Types.Mixed,
       default: null,
     },
-    
+
+    // Website linked to this purchase
     websiteId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "EscortWebsite",
+      default: null,
+      index: true,
     },
 
+    // Purchase Purpose
     purpose: {
       type: String,
       enum: ["initial_purchase", "renewal"],
+      default: "initial_purchase",
     },
 
+    // Payment Consumption Status
+    paymentUsageStatus: {
+      type: String,
+      enum: ["unused", "used"],
+      default: "unused",
+      index: true,
+    },
+
+    // Deployment that consumed this payment
+    deploymentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+
+    // Set only after successful final deployment
     activatedAt: {
       type: Date,
       default: null,
@@ -222,6 +242,22 @@ websiteBuilderTransactionSchema.index({
 websiteBuilderTransactionSchema.index({
   orderId: 1,
   paymentStatus: 1,
+});
+
+// Find unused successful payments for a website
+websiteBuilderTransactionSchema.index({
+  userId: 1,
+  websiteId: 1,
+  paymentStatus: 1,
+  paymentUsageStatus: 1,
+});
+
+// Find latest deployed plan transaction
+websiteBuilderTransactionSchema.index({
+  userId: 1,
+  websiteId: 1,
+  paymentUsageStatus: 1,
+  activatedAt: -1,
 });
 
 const WebsiteBuilderTransactionModel = mongoose.model(

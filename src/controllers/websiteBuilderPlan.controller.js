@@ -363,6 +363,32 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
       return sendExistingAttempt(existingAttempt);
     }
 
+    // Check if user already has an unused successful payment
+    const unusedPayment = await WebsiteBuilderTransactionModel.findOne({
+      userId,
+      websiteId: website?._id,
+      paymentStatus: "finished",
+      paymentUsageStatus: "unused",
+      purpose: {
+        $in: ["initial_purchase", "renewal"],
+      },
+    }).sort({ paidAt: -1, createdAt: -1 });
+
+    if (unusedPayment) {
+      return response.status(200).json({
+        success: true,
+        error: false,
+        type: "payment_already_available",
+        message: "You already have a successful payment awaiting deployment.",
+        transactionId: unusedPayment._id,
+        orderId: unusedPayment.orderId,
+        paymentStatus: unusedPayment.paymentStatus,
+        paymentUsageStatus: unusedPayment.paymentUsageStatus,
+        planId: unusedPayment.planId,
+        planSnapshot: unusedPayment.planSnapshot,
+      });
+    }
+
     // -----------------------------------------
     // 6. CHECK ESCORT AND PLAN
     // -----------------------------------------
@@ -491,6 +517,10 @@ export const createWebsiteBuilderTransaction = async (request, response) => {
 
       websiteId: website?._id || null,
       purpose,
+
+      paymentUsageStatus: "unused",
+      activatedAt: null,
+      deploymentId: null,
 
       orderId,
       idempotencyKey: normalizedKey,
@@ -1220,6 +1250,7 @@ export const websiteBuilderNowPaymentsWebhook = async (request, response) => {
           $set: {
             ...updateData,
             paymentStatus: "finished",
+            paymentUsageStatus: "unused",
             paidAt: new Date(),
           },
         },
@@ -1285,7 +1316,7 @@ export const getMyPurchasedWebsiteBuilderPlan = async (request, response) => {
       userId,
       websiteId: website._id,
       paymentStatus: "finished",
-      activatedAt: null,
+      paymentUsageStatus: "unused",
       purpose: {
         $in: ["initial_purchase", "renewal"],
       },

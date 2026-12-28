@@ -1006,6 +1006,7 @@ export const getMyWebsite = async (req, res) => {
 
     const website = await EscortWebsiteModel.findOne({ userId })
       .populate("templateId")
+      .populate("currentPlanTransactionId")
       .lean();
 
     if (!website) {
@@ -1017,6 +1018,27 @@ export const getMyWebsite = async (req, res) => {
         data: null,
       });
     }
+
+    // Find latest successful payment waiting for deployment
+    const pendingPlanTransaction = await WebsiteBuilderTransactionModel.findOne(
+      {
+        userId,
+        websiteId: website._id,
+        paymentStatus: "finished",
+        $or: [
+          { paymentUsageStatus: "unused" },
+          {
+            paymentUsageStatus: { $exists: false },
+            activatedAt: null,
+          },
+        ],
+        purpose: {
+          $in: ["initial_purchase", "renewal"],
+        },
+      },
+    )
+      .sort({ paidAt: -1, createdAt: -1 })
+      .lean();
 
     const now = new Date();
 
@@ -1142,6 +1164,18 @@ export const getMyWebsite = async (req, res) => {
         deploymentStatus,
         deploymentError: website.deploymentError,
         deployedAt: website.deployedAt,
+
+        currentPlanTransaction: website.currentPlanTransactionId || null,
+
+        pendingPlanTransaction,
+
+        paymentAvailableForDeployment: Boolean(pendingPlanTransaction),
+
+        planStatus: isPlanExpired
+          ? "expired"
+          : hasActivatedPlan
+            ? "active"
+            : "pending_activation",
       },
     });
   } catch (error) {
@@ -1384,8 +1418,14 @@ export const submitWebsiteForReview = async (req, res) => {
         websiteId: website._id,
         purpose: "renewal",
         paymentStatus: "finished",
-        activatedAt: null,
-      }).sort({ paidAt: -1 });
+        $or: [
+          { paymentUsageStatus: "unused" },
+          {
+            paymentUsageStatus: { $exists: false },
+            activatedAt: null,
+          },
+        ],
+      }).sort({ paidAt: -1, createdAt: -1 });
 
       if (!transaction) {
         return res.status(403).json({
@@ -1410,6 +1450,10 @@ export const submitWebsiteForReview = async (req, res) => {
       // Payment activation must happen only after successful deployment.
       website.deploymentStatus = "pending";
       website.deploymentError = "";
+
+      website.reviewStatus = "pending";
+      website.reviewSubmittedAt = now;
+      website.currentStep = 5;
 
       // Keep the previously approved review status.
       // Renewal does not require another admin approval.
@@ -1461,8 +1505,14 @@ export const submitWebsiteForReview = async (req, res) => {
       websiteId: website._id,
       purpose: "initial_purchase",
       paymentStatus: "finished",
-      activatedAt: null,
-    }).sort({ paidAt: -1 });
+      $or: [
+        { paymentUsageStatus: "unused" },
+        {
+          paymentUsageStatus: { $exists: false },
+          activatedAt: null,
+        },
+      ],
+    }).sort({ paidAt: -1, createdAt: -1 });
 
     if (!transaction) {
       return res.status(403).json({

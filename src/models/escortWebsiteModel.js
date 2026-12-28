@@ -250,6 +250,12 @@ const escortWebsiteSchema = new mongoose.Schema(
         default: null,
       },
 
+      currentPlanTransactionId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "WebsiteBuilderTransaction",
+        default: null,
+      },
+
       planName: {
         type: String,
         default: "",
