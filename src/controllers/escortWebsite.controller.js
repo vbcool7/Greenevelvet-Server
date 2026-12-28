@@ -1004,6 +1004,7 @@ export const getMyWebsite = async (req, res) => {
       });
     }
 
+    // 1. Fetch user's website and currently deployed plan transaction
     const website = await EscortWebsiteModel.findOne({ userId })
       .populate("templateId")
       .populate("currentPlanTransactionId")
@@ -1019,14 +1020,17 @@ export const getMyWebsite = async (req, res) => {
       });
     }
 
-    // Find latest successful payment waiting for deployment
+    // 2. Fetch latest successful payment waiting for deployment
+    // This transaction is NOT yet the current deployed plan.
     const pendingPlanTransaction = await WebsiteBuilderTransactionModel.findOne(
       {
         userId,
         websiteId: website._id,
         paymentStatus: "finished",
         $or: [
-          { paymentUsageStatus: "unused" },
+          {
+            paymentUsageStatus: "unused",
+          },
           {
             paymentUsageStatus: { $exists: false },
             activatedAt: null,
@@ -1037,45 +1041,121 @@ export const getMyWebsite = async (req, res) => {
         },
       },
     )
-      .sort({ paidAt: -1, createdAt: -1 })
+      .sort({
+        paidAt: -1,
+        createdAt: -1,
+      })
       .lean();
 
+    // 3. Current deployed plan transaction
+    const currentPlanTransaction =
+      website.currentPlanTransactionId &&
+      typeof website.currentPlanTransactionId === "object"
+        ? website.currentPlanTransactionId
+        : null;
+
+    // 4. Separate current plan and pending purchased plan
+    const currentPlan = website.plan || {};
+
+    const pendingPlanSnapshot = pendingPlanTransaction?.planSnapshot || null;
+
+    const hasPendingSuccessfulPayment = Boolean(
+      pendingPlanTransaction &&
+      pendingPlanTransaction.paymentStatus === "finished",
+    );
+
+    const paymentAvailableForDeployment =
+      hasPendingSuccessfulPayment &&
+      (pendingPlanTransaction.paymentUsageStatus === "unused" ||
+        pendingPlanTransaction.paymentUsageStatus === undefined);
+
+    // 5. Resolve payment status from transaction records
+    // Transaction paymentStatus is the actual gateway payment source.
+    // "finished" is mapped to "paid" for existing frontend compatibility.
+    let paymentStatus;
+
+    if (hasPendingSuccessfulPayment) {
+      paymentStatus = "paid";
+    } else if (currentPlanTransaction?.paymentStatus === "finished") {
+      paymentStatus = "paid";
+    } else {
+      paymentStatus = website.payment?.status || "pending";
+    }
+
+    const transactionPaymentStatus =
+      pendingPlanTransaction?.paymentStatus ||
+      currentPlanTransaction?.paymentStatus ||
+      null;
+
+    // 6. Resolve builder progress
+    const storedCurrentStep = Math.min(
+      Math.max(Number(website.currentStep) || 1, 1),
+      5,
+    );
+
+    let currentStep = storedCurrentStep;
+
+    let resumeStep = storedCurrentStep;
+
+    // A successful initial purchase completes Step 4.
+    // Continue from Step 5 without modifying the database here.
+    if (
+      hasPendingSuccessfulPayment &&
+      pendingPlanTransaction.purpose === "initial_purchase"
+    ) {
+      currentStep = Math.max(currentStep, 5);
+      resumeStep = Math.max(resumeStep, 5);
+    }
+
+    // 7. Current deployed plan expiry calculation
     const now = new Date();
 
-    const planEndDate = website.plan?.endDate
-      ? new Date(website.plan.endDate)
+    const planEndDate = currentPlan.endDate
+      ? new Date(currentPlan.endDate)
       : null;
 
-    const hasActivatedPlan = Boolean(website.plan?.activatedAt);
+    const hasActivatedPlan = Boolean(currentPlan.activatedAt);
 
-    const isPlanExpired =
+    const isPlanExpired = Boolean(
       hasActivatedPlan &&
       planEndDate &&
       !Number.isNaN(planEndDate.getTime()) &&
-      planEndDate <= now;
+      planEndDate <= now,
+    );
 
-    let websiteStatus = website.status;
-    let paymentStatus = website.payment?.status || "pending";
+    // 8. Website lifecycle information
+    const websiteStatus = website.status || "draft";
 
-    let reviewStatus = website.reviewStatus || "not_submitted";
-    let deploymentStatus = website.deploymentStatus || "not_started";
+    const reviewStatus = website.reviewStatus || "not_submitted";
 
-    let resumeStep = Math.min(Math.max(Number(website.currentStep) || 1, 1), 5);
+    const deploymentStatus = website.deploymentStatus || "not_started";
 
     let websiteType;
     let nextAction;
     let message;
 
-    // Expired plan: show renewal state.
-    // Hosting deactivation must be handled by expiry scheduler/service.
+    // 9. Resolve website state
+    // Existing deployed plan expiry takes priority.
     if (isPlanExpired) {
       websiteType = "expired";
-      nextAction = "Renew Plan";
-      message =
-        "Your website plan has expired. Renew your plan to publish your website again.";
+
+      if (
+        paymentAvailableForDeployment &&
+        pendingPlanTransaction?.purpose === "renewal"
+      ) {
+        nextAction = "Renewal Payment Received";
+
+        message =
+          "Your renewal payment was successful and is waiting for deployment.";
+      } else {
+        nextAction = "Renew Plan";
+
+        message =
+          "Your website plan has expired. Renew your plan to publish your website again.";
+      }
     }
 
-    // Published website with active plan
+    // Published website
     else if (websiteStatus === "published") {
       websiteType = "published";
       nextAction = "Manage Website";
@@ -1110,33 +1190,84 @@ export const getMyWebsite = async (req, res) => {
     else if (reviewStatus === "rejected") {
       websiteType = "rejected";
       nextAction = "Update Website";
+
       message =
         website.reviewRemarks || "Your website needs changes before approval.";
     }
 
-    // Draft/payment flow
+    // 10. Draft / payment / builder flow
     else {
       websiteType = "draft";
 
-      if (paymentStatus === "failed" || paymentStatus === "expired") {
-        resumeStep = 4;
-        nextAction = "Retry Payment";
-        message = "Your previous payment failed or expired. Please retry.";
-      } else if (paymentStatus === "pending") {
-        resumeStep = 4;
-        nextAction = "Continue Payment";
-        message = "Your payment is pending.";
-      } else if (paymentStatus === "paid") {
+      // Successful initial purchase awaiting deployment
+      if (
+        hasPendingSuccessfulPayment &&
+        pendingPlanTransaction.purpose === "initial_purchase"
+      ) {
         nextAction =
-          resumeStep === 5 ? "Continue to Preview" : "Continue Website Setup";
+          currentStep >= 5 ? "Continue to Preview" : "Continue Website Setup";
+
+        message =
+          "Your payment was successful. Continue with Step 5 to complete your website setup.";
+      }
+
+      // Successful renewal awaiting deployment
+      else if (
+        hasPendingSuccessfulPayment &&
+        pendingPlanTransaction.purpose === "renewal"
+      ) {
+        nextAction = "Renewal Payment Received";
+
+        message =
+          "Your renewal payment was successful and is awaiting deployment.";
+      }
+
+      // Failed or expired website payment
+      else if (paymentStatus === "failed" || paymentStatus === "expired") {
+        resumeStep = 4;
+        currentStep = 4;
+
+        nextAction = "Retry Payment";
+
+        message =
+          "Your previous payment failed or expired. Please retry your payment.";
+      }
+
+      // Payment pending
+      else if (paymentStatus === "pending") {
+        resumeStep = 4;
+        currentStep = 4;
+
+        nextAction = "Continue Payment";
+
+        message = "Your payment is pending.";
+      }
+
+      // Already paid according to deployed transaction
+      else if (paymentStatus === "paid") {
+        nextAction =
+          resumeStep >= 5 ? "Continue to Preview" : "Continue Website Setup";
 
         message = "Payment successful. Complete your website setup.";
-      } else {
+      }
+
+      // Normal draft
+      else {
         nextAction = "Continue Website Setup";
+
         message = "Your website is saved as a draft.";
       }
     }
 
+    // 11. Current plan status
+    // This is always based on the currently deployed website plan.
+    const planStatus = isPlanExpired
+      ? "expired"
+      : hasActivatedPlan
+        ? "active"
+        : "pending_activation";
+
+    // 12. Final API response
     return res.status(200).json({
       success: true,
       hasWebsite: true,
@@ -1145,37 +1276,65 @@ export const getMyWebsite = async (req, res) => {
 
       data: {
         website,
+
         websiteId: website._id,
+
         status: websiteStatus,
+
+        // Frontend-compatible payment status
         paymentStatus,
-        currentStep: website.currentStep,
+
+        // Actual gateway status from transaction
+        transactionPaymentStatus,
+
+        // Actual saved builder step
+        storedCurrentStep,
+
+        // Effective step for frontend navigation
+        currentStep,
+
         resumeStep,
+
         nextAction,
+
         message,
 
+        // Currently deployed plan dates only
         isPlanExpired: Boolean(isPlanExpired),
-        planStartDate: website.plan?.startDate || null,
-        planEndDate: website.plan?.endDate || null,
+
+        planStartDate: currentPlan.startDate || null,
+
+        planEndDate: currentPlan.endDate || null,
+
+        // Current deployed plan
+        currentPlan,
+
+        currentPlanTransaction,
+
+        // Successful payment waiting for deployment
+        pendingPlanTransaction,
+
+        pendingPlanSnapshot,
+
+        paymentAvailableForDeployment: Boolean(paymentAvailableForDeployment),
+
+        pendingPurchasePurpose: pendingPlanTransaction?.purpose || null,
+
+        planStatus,
 
         reviewStatus,
+
         reviewSubmittedAt: website.reviewSubmittedAt,
+
         reviewRemarks: website.reviewRemarks,
 
         deploymentStatus,
+
+        deploymentId: website.deploymentId || null,
+
         deploymentError: website.deploymentError,
+
         deployedAt: website.deployedAt,
-
-        currentPlanTransaction: website.currentPlanTransactionId || null,
-
-        pendingPlanTransaction,
-
-        paymentAvailableForDeployment: Boolean(pendingPlanTransaction),
-
-        planStatus: isPlanExpired
-          ? "expired"
-          : hasActivatedPlan
-            ? "active"
-            : "pending_activation",
       },
     });
   } catch (error) {
