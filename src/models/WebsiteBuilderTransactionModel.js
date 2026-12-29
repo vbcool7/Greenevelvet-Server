@@ -205,7 +205,7 @@ const websiteBuilderTransactionSchema = new mongoose.Schema(
 
     // Deployment that consumed this payment
     deploymentId: {
-      type: mongoose.Schema.Types.ObjectId,
+      type: String,
       default: null,
     },
 

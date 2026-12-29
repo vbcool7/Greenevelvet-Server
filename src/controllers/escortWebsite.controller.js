@@ -239,28 +239,46 @@ export const saveStep3Content = async (req, res) => {
         });
       }
 
-      // A website currently waiting for admin review cannot be edited.
+      // Website under admin review cannot be edited.
       if (existingWebsite.reviewStatus === "pending") {
         return res.status(409).json({
           success: false,
-          message: "Your website is under review. Editing is currently locked.",
+          message:
+            "Your website has been submitted for admin review. Editing is locked until admin review is completed.",
           reviewStatus: existingWebsite.reviewStatus,
+          canEdit: false,
         });
       }
 
       // An approved website that has not gone live yet must not be edited
       // while its first deployment is pending/in progress.
       // Once published, edits are allowed without submitting for admin review again.
+      // Approved website remains locked until final deployment succeeds.
       if (
         existingWebsite.reviewStatus === "approved" &&
-        existingWebsite.status !== "published"
+        !(
+          existingWebsite.status === "published" &&
+          existingWebsite.deploymentStatus === "deployed"
+        )
       ) {
         return res.status(409).json({
           success: false,
           message:
-            "Your website is approved and waiting for deployment. Editing is temporarily locked.",
+            "Your website has been approved and is awaiting deployment. Editing is locked until deployment succeeds.",
           reviewStatus: existingWebsite.reviewStatus,
           deploymentStatus: existingWebsite.deploymentStatus,
+          canEdit: false,
+        });
+      }
+
+      // Never allow editing while deployment is running.
+      if (["pending", "deploying"].includes(existingWebsite.deploymentStatus)) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "Your website deployment is in progress. Editing is temporarily locked.",
+          deploymentStatus: existingWebsite.deploymentStatus,
+          canEdit: false,
         });
       }
 
@@ -873,6 +891,9 @@ export const saveStep3Content = async (req, res) => {
           _id: existingWebsite._id,
           userId,
           status: existingWebsite.status,
+          reviewStatus: existingWebsite.reviewStatus,
+          deploymentStatus: existingWebsite.deploymentStatus,
+          "domain.lockStatus": existingWebsite.domain?.lockStatus || "unlocked",
         },
         {
           $set: {
@@ -894,9 +915,12 @@ export const saveStep3Content = async (req, res) => {
       );
 
       if (!website) {
-        throw new Error(
-          "Website could not be updated. Please refresh and try again.",
+        const error = new Error(
+          "Website status changed while saving. Please refresh and try again.",
         );
+
+        error.statusCode = 409;
+        throw error;
       }
     } else {
       website = await EscortWebsiteModel.create({
@@ -975,6 +999,13 @@ export const saveStep3Content = async (req, res) => {
       await cleanupUploads(uploadedFiles);
     }
 
+    if (error.statusCode === 409) {
+      return res.status(409).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
     if (error.code === 11000) {
       return res.status(409).json({
         success: false,
@@ -1004,7 +1035,7 @@ export const getMyWebsite = async (req, res) => {
       });
     }
 
-    // 1. Fetch user's website and currently deployed plan transaction
+    // 1. Fetch website and its currently deployed plan transaction.
     const website = await EscortWebsiteModel.findOne({ userId })
       .populate("templateId")
       .populate("currentPlanTransactionId")
@@ -1020,17 +1051,14 @@ export const getMyWebsite = async (req, res) => {
       });
     }
 
-    // 2. Fetch latest successful payment waiting for deployment
-    // This transaction is NOT yet the current deployed plan.
+    // 2. Find latest successful payment awaiting deployment.
     const pendingPlanTransaction = await WebsiteBuilderTransactionModel.findOne(
       {
         userId,
         websiteId: website._id,
         paymentStatus: "finished",
         $or: [
-          {
-            paymentUsageStatus: "unused",
-          },
+          { paymentUsageStatus: "unused" },
           {
             paymentUsageStatus: { $exists: false },
             activatedAt: null,
@@ -1047,34 +1075,29 @@ export const getMyWebsite = async (req, res) => {
       })
       .lean();
 
-    // 3. Current deployed plan transaction
+    // 3. Current deployed plan transaction.
     const currentPlanTransaction =
       website.currentPlanTransactionId &&
       typeof website.currentPlanTransactionId === "object"
         ? website.currentPlanTransactionId
         : null;
 
-    // 4. Separate current plan and pending purchased plan
+    // 4. Separate current plan and pending purchased plan.
     const currentPlan = website.plan || {};
 
     const pendingPlanSnapshot = pendingPlanTransaction?.planSnapshot || null;
 
-    const hasPendingSuccessfulPayment = Boolean(
+    const paymentAvailableForDeployment = Boolean(
       pendingPlanTransaction &&
-      pendingPlanTransaction.paymentStatus === "finished",
+      pendingPlanTransaction.paymentStatus === "finished" &&
+      (pendingPlanTransaction.paymentUsageStatus === "unused" ||
+        pendingPlanTransaction.paymentUsageStatus === undefined),
     );
 
-    const paymentAvailableForDeployment =
-      hasPendingSuccessfulPayment &&
-      (pendingPlanTransaction.paymentUsageStatus === "unused" ||
-        pendingPlanTransaction.paymentUsageStatus === undefined);
-
-    // 5. Resolve payment status from transaction records
-    // Transaction paymentStatus is the actual gateway payment source.
-    // "finished" is mapped to "paid" for existing frontend compatibility.
+    // 5. Resolve payment status.
     let paymentStatus;
 
-    if (hasPendingSuccessfulPayment) {
+    if (paymentAvailableForDeployment) {
       paymentStatus = "paid";
     } else if (currentPlanTransaction?.paymentStatus === "finished") {
       paymentStatus = "paid";
@@ -1087,27 +1110,44 @@ export const getMyWebsite = async (req, res) => {
       currentPlanTransaction?.paymentStatus ||
       null;
 
-    // 6. Resolve builder progress
+    // 6. Resolve builder progress.
     const storedCurrentStep = Math.min(
       Math.max(Number(website.currentStep) || 1, 1),
       5,
     );
 
     let currentStep = storedCurrentStep;
-
     let resumeStep = storedCurrentStep;
 
-    // A successful initial purchase completes Step 4.
-    // Continue from Step 5 without modifying the database here.
+    // Successful initial payment completes Step 4.
+    // Step 5 is available for preview and submission.
     if (
-      hasPendingSuccessfulPayment &&
-      pendingPlanTransaction.purpose === "initial_purchase"
+      paymentAvailableForDeployment &&
+      pendingPlanTransaction?.purpose === "initial_purchase"
     ) {
       currentStep = Math.max(currentStep, 5);
       resumeStep = Math.max(resumeStep, 5);
     }
 
-    // 7. Current deployed plan expiry calculation
+    // Submitted or approved website has completed all five steps.
+    const reviewStatus = website.reviewStatus || "not_submitted";
+
+    const deploymentStatus = website.deploymentStatus || "not_started";
+
+    if (
+      ["pending", "approved"].includes(reviewStatus) ||
+      ["pending", "deploying", "deployed"].includes(deploymentStatus)
+    ) {
+      currentStep = 5;
+      resumeStep = 5;
+    }
+
+    const completedSteps = Array.from(
+      { length: currentStep },
+      (_, index) => index + 1,
+    );
+
+    // 7. Current deployed plan expiry.
     const now = new Date();
 
     const planEndDate = currentPlan.endDate
@@ -1123,151 +1163,204 @@ export const getMyWebsite = async (req, res) => {
       planEndDate <= now,
     );
 
-    // 8. Website lifecycle information
-    const websiteStatus = website.status || "draft";
-
-    const reviewStatus = website.reviewStatus || "not_submitted";
-
-    const deploymentStatus = website.deploymentStatus || "not_started";
-
-    let websiteType;
-    let nextAction;
-    let message;
-
-    // 9. Resolve website state
-    // Existing deployed plan expiry takes priority.
-    if (isPlanExpired) {
-      websiteType = "expired";
-
-      if (
-        paymentAvailableForDeployment &&
-        pendingPlanTransaction?.purpose === "renewal"
-      ) {
-        nextAction = "Renewal Payment Received";
-
-        message =
-          "Your renewal payment was successful and is waiting for deployment.";
-      } else {
-        nextAction = "Renew Plan";
-
-        message =
-          "Your website plan has expired. Renew your plan to publish your website again.";
-      }
-    }
-
-    // Published website
-    else if (websiteStatus === "published") {
-      websiteType = "published";
-      nextAction = "Manage Website";
-      message = "Your website is live.";
-    }
-
-    // Waiting for admin review
-    else if (reviewStatus === "pending") {
-      websiteType = "under_review";
-      nextAction = "Wait for Review";
-      message = "Your website is waiting for admin approval.";
-    }
-
-    // Approved, deployment pending/in progress
-    else if (
-      reviewStatus === "approved" &&
-      ["pending", "deploying"].includes(deploymentStatus)
-    ) {
-      websiteType = "deploying";
-      nextAction = "Deployment in Progress";
-      message = "Your website is approved and deployment is in progress.";
-    }
-
-    // Deployment failed
-    else if (deploymentStatus === "failed") {
-      websiteType = "deployment_failed";
-      nextAction = "Retry Deployment";
-      message = "Website deployment failed. Please retry deployment.";
-    }
-
-    // Rejected by admin
-    else if (reviewStatus === "rejected") {
-      websiteType = "rejected";
-      nextAction = "Update Website";
-
-      message =
-        website.reviewRemarks || "Your website needs changes before approval.";
-    }
-
-    // 10. Draft / payment / builder flow
-    else {
-      websiteType = "draft";
-
-      // Successful initial purchase awaiting deployment
-      if (
-        hasPendingSuccessfulPayment &&
-        pendingPlanTransaction.purpose === "initial_purchase"
-      ) {
-        nextAction =
-          currentStep >= 5 ? "Continue to Preview" : "Continue Website Setup";
-
-        message =
-          "Your payment was successful. Continue with Step 5 to complete your website setup.";
-      }
-
-      // Successful renewal awaiting deployment
-      else if (
-        hasPendingSuccessfulPayment &&
-        pendingPlanTransaction.purpose === "renewal"
-      ) {
-        nextAction = "Renewal Payment Received";
-
-        message =
-          "Your renewal payment was successful and is awaiting deployment.";
-      }
-
-      // Failed or expired website payment
-      else if (paymentStatus === "failed" || paymentStatus === "expired") {
-        resumeStep = 4;
-        currentStep = 4;
-
-        nextAction = "Retry Payment";
-
-        message =
-          "Your previous payment failed or expired. Please retry your payment.";
-      }
-
-      // Payment pending
-      else if (paymentStatus === "pending") {
-        resumeStep = 4;
-        currentStep = 4;
-
-        nextAction = "Continue Payment";
-
-        message = "Your payment is pending.";
-      }
-
-      // Already paid according to deployed transaction
-      else if (paymentStatus === "paid") {
-        nextAction =
-          resumeStep >= 5 ? "Continue to Preview" : "Continue Website Setup";
-
-        message = "Payment successful. Complete your website setup.";
-      }
-
-      // Normal draft
-      else {
-        nextAction = "Continue Website Setup";
-
-        message = "Your website is saved as a draft.";
-      }
-    }
-
-    // 11. Current plan status
-    // This is always based on the currently deployed website plan.
     const planStatus = isPlanExpired
       ? "expired"
       : hasActivatedPlan
         ? "active"
         : "pending_activation";
 
-    // 12. Final API response
+    // 8. Website and domain details.
+    const websiteStatus = website.status || "draft";
+
+    const subdomain = website.domain?.subdomain || "";
+
+    const websiteUrl = subdomain
+      ? `https://${subdomain}.greenevelvet.com`
+      : null;
+
+    const domainLockStatus = website.domain?.lockStatus || "unlocked";
+
+    // 9. Editing permission.
+    // Rejected websites can be edited.
+    // Pending review and approved-but-not-deployed websites cannot.
+    const canEdit =
+      reviewStatus === "rejected"
+        ? true
+        : reviewStatus === "pending"
+          ? false
+          : reviewStatus === "approved" &&
+              !(
+                websiteStatus === "published" && deploymentStatus === "deployed"
+              )
+            ? false
+            : ["pending", "deploying"].includes(deploymentStatus)
+              ? false
+              : !["suspended"].includes(websiteStatus);
+
+    // 10. Resolve website lifecycle.
+    let websiteType;
+    let nextAction;
+    let message;
+    let notification = null;
+
+    const expectedReviewTime = "1-2 business days";
+
+    // Suspended website.
+    if (websiteStatus === "suspended") {
+      websiteType = "suspended";
+      nextAction = "Contact Support";
+      message = "Your website has been suspended.";
+    }
+
+    // Rejected website.
+    else if (reviewStatus === "rejected") {
+      websiteType = "rejected";
+      nextAction = "Update Website";
+
+      message =
+        website.reviewRemarks || "Your website needs changes before approval.";
+
+      notification = {
+        type: "rejected",
+        message,
+      };
+    }
+
+    // Waiting for admin review.
+    else if (reviewStatus === "pending") {
+      websiteType = "under_review";
+      nextAction = "Wait for Admin Review";
+
+      message =
+        "Your website has been submitted and is waiting for admin review. You do not need to submit it again.";
+
+      notification = {
+        type: "under_review",
+        message,
+        expectedReviewTime,
+      };
+    }
+
+    // Admin approved, but deployment has not started.
+    else if (
+      reviewStatus === "approved" &&
+      ["not_started", "failed"].includes(deploymentStatus)
+    ) {
+      websiteType = "approved_awaiting_deployment";
+      nextAction = "Wait for Website Deployment";
+
+      message =
+        "Your website has been approved. Our team will now prepare it for deployment. Your website will be live once deployment is complete.";
+
+      notification = {
+        type: "approved",
+        message,
+      };
+    }
+
+    // Deployment is in progress.
+    else if (
+      reviewStatus === "approved" &&
+      ["pending", "deploying"].includes(deploymentStatus)
+    ) {
+      websiteType = "deploying";
+      nextAction = "Wait for Deployment";
+
+      message = "Your website has been approved and deployment is in progress.";
+
+      notification = {
+        type: "deploying",
+        message,
+      };
+    }
+
+    // Deployment failed.
+    else if (deploymentStatus === "failed") {
+      websiteType = "deployment_failed";
+      nextAction = "Contact Support";
+
+      message =
+        website.deploymentError ||
+        "Website deployment failed. Please contact support.";
+    }
+
+    // Published website.
+    else if (websiteStatus === "published" && deploymentStatus === "deployed") {
+      if (isPlanExpired) {
+        websiteType = "expired";
+        nextAction = "Renew Plan";
+        message =
+          "Your website plan has expired. Renew your plan to continue your website service.";
+      } else {
+        websiteType = "published";
+        nextAction = "Manage Website";
+        message = "Your website is live.";
+      }
+    }
+
+    // Expired plan that is not currently published.
+    else if (isPlanExpired) {
+      websiteType = "expired";
+
+      if (
+        paymentAvailableForDeployment &&
+        pendingPlanTransaction?.purpose === "renewal"
+      ) {
+        nextAction = "Wait for Renewal Processing";
+
+        message =
+          "Your renewal payment was successful and is waiting for the renewal process.";
+      } else {
+        nextAction = "Renew Plan";
+        message = "Your website plan has expired. Renew your plan to continue.";
+      }
+    }
+
+    // Draft / payment flow.
+    else {
+      websiteType = "draft";
+
+      if (
+        paymentAvailableForDeployment &&
+        pendingPlanTransaction?.purpose === "initial_purchase"
+      ) {
+        nextAction = "Continue to Preview";
+
+        message =
+          "Your payment was successful. Continue with Step 5 to complete your website setup.";
+      } else if (
+        paymentAvailableForDeployment &&
+        pendingPlanTransaction?.purpose === "renewal"
+      ) {
+        nextAction = "Wait for Renewal Processing";
+
+        message =
+          "Your renewal payment was successful and is awaiting processing.";
+      } else if (paymentStatus === "failed" || paymentStatus === "expired") {
+        currentStep = 4;
+        resumeStep = 4;
+
+        nextAction = "Retry Payment";
+        message =
+          "Your previous payment failed or expired. Please retry your payment.";
+      } else if (paymentStatus === "pending") {
+        currentStep = 4;
+        resumeStep = 4;
+
+        nextAction = "Continue Payment";
+        message = "Your payment is pending.";
+      } else {
+        nextAction = "Continue Website Setup";
+        message = "Your website is saved as a draft.";
+      }
+    }
+
+    // 11. Review information.
+    const reviewSubmittedAt = website.reviewSubmittedAt || null;
+
+    const reviewRemarks = website.reviewRemarks || "";
+
+    // 12. Return complete response.
     return res.status(200).json({
       success: true,
       hasWebsite: true,
@@ -1276,65 +1369,60 @@ export const getMyWebsite = async (req, res) => {
 
       data: {
         website,
-
         websiteId: website._id,
 
+        // Actual website status.
         status: websiteStatus,
 
-        // Frontend-compatible payment status
-        paymentStatus,
+        // Website URL and domain.
+        websiteUrl,
+        subdomain,
+        domainLockStatus,
 
-        // Actual gateway status from transaction
+        // Payment information.
+        paymentStatus,
         transactionPaymentStatus,
 
-        // Actual saved builder step
+        // Builder progress.
         storedCurrentStep,
-
-        // Effective step for frontend navigation
         currentStep,
-
         resumeStep,
+        completedSteps,
+
+        // Website lifecycle.
+        websiteLifecycle: websiteType,
+        canEdit,
 
         nextAction,
-
         message,
+        notification,
 
-        // Currently deployed plan dates only
+        // Current deployed plan.
+        currentPlan,
+        currentPlanTransaction,
+        planStatus,
         isPlanExpired: Boolean(isPlanExpired),
-
         planStartDate: currentPlan.startDate || null,
-
         planEndDate: currentPlan.endDate || null,
 
-        // Current deployed plan
-        currentPlan,
-
-        currentPlanTransaction,
-
-        // Successful payment waiting for deployment
+        // Pending payment is kept separate from current plan.
         pendingPlanTransaction,
-
         pendingPlanSnapshot,
-
-        paymentAvailableForDeployment: Boolean(paymentAvailableForDeployment),
-
+        paymentAvailableForDeployment,
         pendingPurchasePurpose: pendingPlanTransaction?.purpose || null,
 
-        planStatus,
-
+        // Review information.
         reviewStatus,
+        reviewSubmittedAt,
+        reviewRemarks,
+        expectedReviewTime:
+          reviewStatus === "pending" ? expectedReviewTime : null,
 
-        reviewSubmittedAt: website.reviewSubmittedAt,
-
-        reviewRemarks: website.reviewRemarks,
-
+        // Deployment information.
         deploymentStatus,
-
         deploymentId: website.deploymentId || null,
-
-        deploymentError: website.deploymentError,
-
-        deployedAt: website.deployedAt,
+        deploymentError: website.deploymentError || "",
+        deployedAt: website.deployedAt || null,
       },
     });
   } catch (error) {
@@ -1502,7 +1590,7 @@ export async function getEscortDetails(req, res) {
 export const submitWebsiteForReview = async (req, res) => {
   try {
     const userId = req.user?._id || req.user?.id;
-    const { domain } = req.body;
+    const { domain } = req.body || {};
 
     if (!userId) {
       return res.status(401).json({
@@ -1520,6 +1608,7 @@ export const submitWebsiteForReview = async (req, res) => {
       });
     }
 
+    // 1. Prevent submission of suspended websites.
     if (website.status === "suspended") {
       return res.status(403).json({
         success: false,
@@ -1527,7 +1616,40 @@ export const submitWebsiteForReview = async (req, res) => {
       });
     }
 
-    // 1. Validate website content
+    // 2. Prevent duplicate submission.
+    if (website.reviewStatus === "pending") {
+      return res.status(409).json({
+        success: false,
+        message:
+          "Your website has already been submitted and is waiting for admin review.",
+        reviewStatus: website.reviewStatus,
+        canEdit: false,
+      });
+    }
+
+    // 3. Prevent resubmission after approval or deployment.
+    if (
+      website.reviewStatus === "approved" ||
+      ["pending", "deploying", "deployed"].includes(website.deploymentStatus)
+    ) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "Your website has already been approved or submitted for deployment. Changes are not allowed.",
+        reviewStatus: website.reviewStatus,
+        deploymentStatus: website.deploymentStatus,
+        canEdit: false,
+      });
+    }
+
+    if (website.status === "published") {
+      return res.status(409).json({
+        success: false,
+        message: "Your website is already published.",
+      });
+    }
+
+    // 4. Validate website content.
     if (!website.content?.displayName?.trim()) {
       return res.status(400).json({
         success: false,
@@ -1535,8 +1657,7 @@ export const submitWebsiteForReview = async (req, res) => {
       });
     }
 
-    // 2. Step 4 must at least be reached.
-    // Step 4 is considered complete after verifying successful payment.
+    // 5. Step 4 must be completed before final submission.
     if (Number(website.currentStep) < 4) {
       return res.status(400).json({
         success: false,
@@ -1545,35 +1666,9 @@ export const submitWebsiteForReview = async (req, res) => {
       });
     }
 
-    // 3. Validate domain
-    const submittedSubdomain =
-      typeof domain?.subdomain === "string"
-        ? domain.subdomain.trim().toLowerCase()
-        : website.domain?.subdomain?.trim().toLowerCase() || "";
-
-    if (
-      !submittedSubdomain ||
-      submittedSubdomain.length < 3 ||
-      submittedSubdomain.length > 63 ||
-      !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(submittedSubdomain)
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Please enter a valid website subdomain.",
-      });
-    }
-
-    // Save selected subdomain before submission
-    website.domain = {
-      ...(website.domain?.toObject?.() || website.domain || {}),
-      type: "subdomain",
-      subdomain: submittedSubdomain,
-      dnsVerified: false,
-      sslStatus: "none",
-    };
-
     const now = new Date();
 
+    // 6. Check current deployed plan expiry.
     const planEndDate = website.plan?.endDate
       ? new Date(website.plan.endDate)
       : null;
@@ -1587,10 +1682,57 @@ export const submitWebsiteForReview = async (req, res) => {
       planEndDate <= now,
     );
 
-    // Common successful unused payment query conditions
-    const unusedPaymentCondition = {
+    // 7. Renewal is handled separately.
+    // This endpoint handles initial website review submission only.
+    if (isPlanExpired) {
+      return res.status(409).json({
+        success: false,
+        type: "renewal_flow_separate",
+        message:
+          "Your current plan has expired. Please continue through the renewal process.",
+        canEdit: false,
+        planStatus: "expired",
+      });
+    }
+
+    // 8. Validate submitted subdomain.
+    const submittedSubdomain =
+      typeof domain?.subdomain === "string"
+        ? domain.subdomain.trim().toLowerCase()
+        : website.domain?.subdomain?.trim().toLowerCase() || "";
+
+    const subdomainRegex = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+
+    if (
+      !submittedSubdomain ||
+      submittedSubdomain.length < 3 ||
+      submittedSubdomain.length > 63 ||
+      !subdomainRegex.test(submittedSubdomain)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter a valid website subdomain.",
+      });
+    }
+
+    // 9. Check subdomain availability.
+    const existingSubdomain = await EscortWebsiteModel.exists({
+      _id: { $ne: website._id },
+      "domain.subdomain": submittedSubdomain,
+    });
+
+    if (existingSubdomain) {
+      return res.status(409).json({
+        success: false,
+        message: "This website subdomain is already taken.",
+      });
+    }
+
+    // 10. Verify successful and unused initial purchase.
+    const transaction = await WebsiteBuilderTransactionModel.findOne({
       userId,
       websiteId: website._id,
+      purpose: "initial_purchase",
       paymentStatus: "finished",
       $or: [
         { paymentUsageStatus: "unused" },
@@ -1599,97 +1741,6 @@ export const submitWebsiteForReview = async (req, res) => {
           activatedAt: null,
         },
       ],
-    };
-
-    // =========================================
-    // RENEWAL FLOW
-    // =========================================
-
-    if (isPlanExpired) {
-      const transaction = await WebsiteBuilderTransactionModel.findOne({
-        ...unusedPaymentCondition,
-        purpose: "renewal",
-      }).sort({
-        paidAt: -1,
-        createdAt: -1,
-      });
-
-      if (!transaction) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "A new successful renewal payment is required before deployment.",
-        });
-      }
-
-      if (
-        website.deploymentStatus === "pending" ||
-        website.deploymentStatus === "deploying"
-      ) {
-        return res.status(409).json({
-          success: false,
-          message: "Website deployment is already in progress.",
-          deploymentStatus: website.deploymentStatus,
-        });
-      }
-
-      // Successful payment completes Step 4.
-      // Do not consume payment until final deployment succeeds.
-      website.currentStep = 5;
-      website.deploymentStatus = "pending";
-      website.deploymentError = "";
-
-      // Preserve existing renewal workflow.
-      website.reviewStatus = "pending";
-      website.reviewSubmittedAt = now;
-
-      await website.save();
-
-      return res.status(200).json({
-        success: true,
-        message: "Renewal payment verified. Website is ready for redeployment.",
-        data: {
-          websiteId: website._id,
-          transactionId: transaction._id,
-          purpose: "renewal",
-          currentStep: website.currentStep,
-          reviewStatus: website.reviewStatus,
-          deploymentStatus: website.deploymentStatus,
-          requiresAdminApproval: false,
-          requiresDeployment: true,
-        },
-      });
-    }
-
-    // =========================================
-    // INITIAL PURCHASE FLOW
-    // =========================================
-
-    if (website.reviewStatus === "pending") {
-      return res.status(409).json({
-        success: false,
-        message: "Your website is already submitted for review.",
-      });
-    }
-
-    if (website.reviewStatus === "approved") {
-      return res.status(409).json({
-        success: false,
-        message: "Your website is already approved.",
-      });
-    }
-
-    if (website.status === "published") {
-      return res.status(409).json({
-        success: false,
-        message: "Your website is already published.",
-      });
-    }
-
-    // Verify actual successful payment from transaction collection.
-    const transaction = await WebsiteBuilderTransactionModel.findOne({
-      ...unusedPaymentCondition,
-      purpose: "initial_purchase",
     }).sort({
       paidAt: -1,
       createdAt: -1,
@@ -1702,45 +1753,96 @@ export const submitWebsiteForReview = async (req, res) => {
       });
     }
 
-    // Step 4 payment verified. Save Step 5 in database.
-    // Payment remains unused until final deployment succeeds.
+    // 11. Save subdomain and lock it after submission.
+    website.domain.type = "subdomain";
+    website.domain.subdomain = submittedSubdomain;
+    website.domain.lockStatus = "locked_after_submit";
+    website.domain.dnsVerified = false;
+    website.domain.sslStatus = "none";
+
+    // 12. Complete Step 5.
     website.currentStep = 5;
 
+    // 13. Link successful payment with website.
     website.payment.status = "paid";
     website.payment.transactionId = String(transaction._id);
     website.payment.provider = "NOWPayments";
     website.payment.paidAt = transaction.paidAt || now;
 
+    // 14. Submit website for admin review.
     website.reviewStatus = "pending";
     website.reviewSubmittedAt = now;
+
+    // Clear previous rejection details on resubmission.
     website.reviewedBy = null;
     website.reviewedAt = null;
     website.reviewRemarks = "";
 
+    // 15. Deployment must not start before admin approval.
     website.deploymentStatus = "not_started";
     website.deploymentId = "";
     website.deploymentError = "";
     website.deployedAt = null;
 
+    // IMPORTANT:
+    // Payment remains unused.
+    // Plan is not activated here.
+    // Both happen only after successful final deployment.
+
     await website.save();
 
+    const websiteUrl = `https://${submittedSubdomain}.greenevelvet.com`;
+
+    // 16. Return submission details.
     return res.status(200).json({
       success: true,
       message: "Website submitted successfully for admin review.",
+
       data: {
         websiteId: website._id,
         transactionId: transaction._id,
         purpose: "initial_purchase",
+
         status: website.status,
-        currentStep: website.currentStep,
+        currentStep: 5,
+        completedSteps: [1, 2, 3, 4, 5],
+
         reviewStatus: website.reviewStatus,
         reviewSubmittedAt: website.reviewSubmittedAt,
+
         deploymentStatus: website.deploymentStatus,
+
+        websiteLifecycle: "under_review",
+        websiteUrl,
+
+        canEdit: false,
+
+        expectedReviewTime: "1-2 business days",
+
+        notification: {
+          type: "under_review",
+          message:
+            "Your website has been submitted and is waiting for admin review. You do not need to submit it again.",
+        },
+
+        nextAction: "Wait for Admin Review",
+
         requiresAdminApproval: true,
+        requiresDeployment: false,
+
+        paymentStatus: transaction.paymentStatus,
+        paymentUsageStatus: transaction.paymentUsageStatus,
       },
     });
   } catch (error) {
     console.error("submitWebsiteForReview error:", error);
+
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: "This website subdomain is already taken.",
+      });
+    }
 
     return res.status(500).json({
       success: false,

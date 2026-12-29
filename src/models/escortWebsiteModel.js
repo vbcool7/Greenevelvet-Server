@@ -114,7 +114,7 @@ const escortWebsiteSchema = new mongoose.Schema(
     // 1. Ownership & Template Reference
     userId: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: "User",
+      ref: "Escort",
       required: true,
       unique: true,
       index: true,
@@ -246,7 +246,7 @@ const escortWebsiteSchema = new mongoose.Schema(
     plan: {
       planId: {
         type: mongoose.Schema.Types.ObjectId,
-        ref: "WebsitePlan",
+        ref: "WebsiteBuilderPlan",
         default: null,
       },
 
@@ -374,6 +374,11 @@ const escortWebsiteSchema = new mongoose.Schema(
         type: String,
         enum: ["none", "pending", "active"],
         default: "none",
+      },
+      lockStatus: {
+        type: String,
+        enum: ["unlocked", "locked_after_submit"],
+        default: "unlocked",
       },
     },
 
