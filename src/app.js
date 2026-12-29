@@ -28,6 +28,7 @@ import liveCamRouter from "./routes/livecamRouter.js";
 import websiteTemplateRouter from "./routes/websiteTemplateRoutes.js";
 import erscortWebsiteRouter from "./routes/escortWebsiteRouter.js";
 import websiteBuilderPlanRouter from "./routes/websitebuilderPlanRoute.js";
+import websiteManagementRouter from "./routes/websiteManagement.route.js";
 
 const app = express();
 
@@ -124,6 +125,8 @@ app.use("/partner", partnerApplicationRouter);
 app.use("/banner", bannerRouter);
 app.use("/reels", reelsRouter);
 app.use("/feedback", feedbackRouter);
+app.use("/websitemanagement", websiteManagementRouter);
+
 
 // Live Cam Module Routes
 app.use("/livecam", liveCamRouter);
