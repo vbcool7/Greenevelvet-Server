@@ -472,3 +472,219 @@ export const getWebsiteRequestPreview = async (req, res) => {
     });
   }
 };
+
+// --------------------------------------------------
+// GET WEBSITE REQUEST PREVIEW FOR ADMIN
+// --------------------------------------------------
+
+export const approveWebsiteRequest = async (req, res) => {
+  try {
+    const { websiteId } = req.params;
+
+    // Admin ID: adjust according to your admin auth middleware.
+    const adminId = req.admin?._id || req.admin?.id;
+
+    if (!adminId) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized admin.",
+      });
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(websiteId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid website ID.",
+      });
+    }
+
+    const website = await EscortWebsiteModel.findById(websiteId);
+
+    if (!website) {
+      return res.status(404).json({
+        success: false,
+        message: "Website request not found.",
+      });
+    }
+
+    if (website.reviewStatus !== "pending") {
+      return res.status(409).json({
+        success: false,
+        message: `Website cannot be approved. Current review status: ${website.reviewStatus}.`,
+        reviewStatus: website.reviewStatus,
+      });
+    }
+
+    if (website.status === "suspended") {
+      return res.status(403).json({
+        success: false,
+        message: "Suspended websites cannot be approved.",
+      });
+    }
+
+    // Approval does not publish or deploy the website.
+    // Payment remains unused.
+    const updatedWebsite = await EscortWebsiteModel.findOneAndUpdate(
+      {
+        _id: websiteId,
+        reviewStatus: "pending",
+        status: { $ne: "suspended" },
+      },
+      {
+        $set: {
+          reviewStatus: "approved",
+          reviewedBy: adminId,
+          reviewedAt: new Date(),
+          reviewRemarks: "",
+          "domain.lockStatus": "locked_after_submit",
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+      },
+    );
+
+    if (!updatedWebsite) {
+      return res.status(409).json({
+        success: false,
+        message: "Website review was already processed. Please refresh.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Website request approved successfully.",
+      data: {
+        websiteId: updatedWebsite._id,
+        reviewStatus: updatedWebsite.reviewStatus,
+        reviewedAt: updatedWebsite.reviewedAt,
+        reviewedBy: updatedWebsite.reviewedBy,
+        deploymentStatus: updatedWebsite.deploymentStatus,
+        websiteStatus: updatedWebsite.status,
+        canEdit: false,
+        requiresDeployment: true,
+      },
+    });
+  } catch (error) {
+    console.error("approveWebsiteRequest error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to approve website request.",
+      error: process.env.NODE_ENV === "development" ? error.message : undefined,
+    });
+  }
+};
+
+// --------------------------------------------------
+// GET WEBSITE REQUEST PREVIEW FOR ADMIN
+// --------------------------------------------------
+
+export const rejectWebsiteRequest = async (req, res) => {
+  try {
+    const { websiteId } = req.params;
+    const { remarks } = req.body || {};
+
+    // Admin ID: adjust according to your admin auth middleware.
+    const adminId = req.admin?._id || req.admin?.id;
+
+    if (!adminId) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized admin.",
+      });
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(websiteId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid website ID.",
+      });
+    }
+
+    const cleanRemarks = typeof remarks === "string" ? remarks.trim() : "";
+
+    if (!cleanRemarks) {
+      return res.status(400).json({
+        success: false,
+        message: "Rejection remarks are required.",
+      });
+    }
+
+    if (cleanRemarks.length > 2000) {
+      return res.status(400).json({
+        success: false,
+        message: "Rejection remarks cannot exceed 2000 characters.",
+      });
+    }
+
+    const updatedWebsite = await EscortWebsiteModel.findOneAndUpdate(
+      {
+        _id: websiteId,
+        reviewStatus: "pending",
+        status: { $ne: "suspended" },
+      },
+      {
+        $set: {
+          reviewStatus: "rejected",
+          reviewedBy: adminId,
+          reviewedAt: new Date(),
+          reviewRemarks: cleanRemarks,
+          "domain.lockStatus": "unlocked",
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+      },
+    );
+
+    if (!updatedWebsite) {
+      const existingWebsite = await EscortWebsiteModel.findById(
+        websiteId,
+      ).select("reviewStatus status");
+
+      if (!existingWebsite) {
+        return res.status(404).json({
+          success: false,
+          message: "Website request not found.",
+        });
+      }
+
+      if (existingWebsite.status === "suspended") {
+        return res.status(403).json({
+          success: false,
+          message: "Suspended websites cannot be rejected.",
+        });
+      }
+
+      return res.status(409).json({
+        success: false,
+        message: "Only pending website requests can be rejected.",
+        reviewStatus: existingWebsite.reviewStatus,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Website request rejected successfully.",
+      data: {
+        websiteId: updatedWebsite._id,
+        reviewStatus: updatedWebsite.reviewStatus,
+        reviewedAt: updatedWebsite.reviewedAt,
+        reviewedBy: updatedWebsite.reviewedBy,
+        reviewRemarks: updatedWebsite.reviewRemarks,
+        canEdit: true,
+      },
+    });
+  } catch (error) {
+    console.error("rejectWebsiteRequest error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to reject website request.",
+      error: process.env.NODE_ENV === "development" ? error.message : undefined,
+    });
+  }
+};
