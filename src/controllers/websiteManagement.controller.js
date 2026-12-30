@@ -323,3 +323,152 @@ export const getAllWebsiteRequests = async (req, res) => {
     });
   }
 };
+
+// --------------------------------------------------
+// GET WEBSITE REQUEST PREVIEW FOR ADMIN
+// --------------------------------------------------
+
+export const getWebsiteRequestPreview = async (req, res) => {
+  try {
+    const { websiteId } = req.params;
+
+    // 1. Validate website ID
+    if (!mongoose.Types.ObjectId.isValid(websiteId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid website ID.",
+      });
+    }
+
+    // 2. Fetch website with owner and selected template
+    const website = await EscortWebsiteModel.findById(websiteId)
+      .populate({
+        path: "userId",
+        model: EscortModel,
+        select:
+          "name email mobile country countryCode city escortId status isVerified",
+      })
+      .populate({
+        path: "templateId",
+      })
+      .lean();
+
+    if (!website) {
+      return res.status(404).json({
+        success: false,
+        message: "Website request not found.",
+      });
+    }
+
+    // 3. Get exact linked payment transaction
+    const transactionId = website.payment?.transactionId;
+
+    let transaction = null;
+
+    if (transactionId && mongoose.Types.ObjectId.isValid(transactionId)) {
+      transaction = await WebsiteBuilderTransactionModel.findOne({
+        _id: transactionId,
+        websiteId: website._id,
+        userId: website.userId?._id || website.userId,
+        purpose: "initial_purchase",
+        paymentStatus: "finished",
+      })
+        .select(
+          "orderId planId planSnapshot priceAmount priceCurrency paymentStatus paymentUsageStatus paidAt purpose",
+        )
+        .lean();
+    }
+
+    // 4. Build website URL
+    const subdomain = website.domain?.subdomain || "";
+
+    const websiteUrl = subdomain
+      ? `https://${subdomain}.greenevelvet.com`
+      : null;
+
+    // 5. Return preview data
+    return res.status(200).json({
+      success: true,
+      message: "Website preview data fetched successfully.",
+
+      data: {
+        websiteId: website._id,
+
+        owner: website.userId
+          ? {
+              _id: website.userId._id,
+              name: website.userId.name,
+              email: website.userId.email,
+              mobile: website.userId.mobile,
+              country: website.userId.country,
+              countryCode: website.userId.countryCode,
+              city: website.userId.city,
+              escortId: website.userId.escortId,
+              accountStatus: website.userId.status,
+              isVerified: website.userId.isVerified,
+            }
+          : null,
+
+        website: {
+          status: website.status,
+          currentStep: website.currentStep,
+
+          template: website.templateId || null,
+          templateCode: website.templateCode,
+          layoutKey: website.layoutKey,
+
+          content: website.content || {},
+          seo: website.seo || {},
+          customTheme: website.customTheme || {},
+
+          domain: website.domain || {},
+          websiteUrl,
+        },
+
+        review: {
+          status: website.reviewStatus,
+          submittedAt: website.reviewSubmittedAt,
+          reviewedAt: website.reviewedAt,
+          remarks: website.reviewRemarks,
+        },
+
+        deployment: {
+          status: website.deploymentStatus,
+          deployedAt: website.deployedAt,
+        },
+
+        payment: transaction
+          ? {
+              transactionId: transaction._id,
+              orderId: transaction.orderId,
+              purpose: transaction.purpose,
+              paymentStatus: transaction.paymentStatus,
+              paymentUsageStatus: transaction.paymentUsageStatus,
+              amount: transaction.priceAmount,
+              currency: transaction.priceCurrency,
+              paidAt: transaction.paidAt,
+              plan: transaction.planSnapshot,
+              planId: transaction.planId,
+            }
+          : null,
+
+        preview: {
+          isAdminPreview: true,
+          isReadOnly: true,
+          isLive: website.status === "published",
+        },
+
+        createdAt: website.createdAt,
+        updatedAt: website.updatedAt,
+      },
+    });
+  } catch (error) {
+    console.error("getWebsiteRequestPreview error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch website preview.",
+      error: process.env.NODE_ENV === "development" ? error.message : undefined,
+    });
+  }
+};
