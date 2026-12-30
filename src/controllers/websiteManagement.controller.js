@@ -482,7 +482,7 @@ export const approveWebsiteRequest = async (req, res) => {
     const { websiteId } = req.params;
 
     // Admin ID: adjust according to your admin auth middleware.
-    const adminId = req.admin?._id || req.admin?.id;
+    const adminId = req.user?._id || req.user?.id;
 
     if (!adminId) {
       return res.status(401).json({
@@ -587,7 +587,7 @@ export const rejectWebsiteRequest = async (req, res) => {
     const { remarks } = req.body || {};
 
     // Admin ID: adjust according to your admin auth middleware.
-    const adminId = req.admin?._id || req.admin?.id;
+    const adminId = req.user?._id || req.user?.id;
 
     if (!adminId) {
       return res.status(401).json({

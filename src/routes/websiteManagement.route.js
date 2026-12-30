@@ -22,11 +22,13 @@ websiteManagementRouter.get(
 
 websiteManagementRouter.patch(
   "/website-requests/:websiteId/approve",
+  protect(["Admin"]),
   approveWebsiteRequest,
 );
 
 websiteManagementRouter.patch(
   "/website-requests/:websiteId/reject",
+  protect(["Admin"]),
   rejectWebsiteRequest,
 );
 
