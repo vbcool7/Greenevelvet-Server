@@ -466,8 +466,9 @@ export const saveStep3Content = async (req, res) => {
     // 9. PAID USER PERMISSION CHECKS
     if (isPaid) {
       const features = existingWebsite.plan?.features || {};
+      const isRejected = existingWebsite?.reviewStatus === "rejected";
 
-      if (templateChanged && !features.canChangeTemplate) {
+      if (templateChanged && !features.canChangeTemplate && !isRejected) {
         return res.status(403).json({
           success: false,
           message: "Your current plan does not allow template changes.",
