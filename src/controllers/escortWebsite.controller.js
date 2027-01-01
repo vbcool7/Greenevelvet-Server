@@ -1852,3 +1852,61 @@ export const submitWebsiteForReview = async (req, res) => {
     });
   }
 };
+
+export const getPublicWebsite = async (req, res) => {
+  try {
+    const subdomain = String(req.params.subdomain || "")
+      .trim()
+      .toLowerCase();
+
+    const subdomainRegex = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+
+    if (
+      subdomain.length < 3 ||
+      subdomain.length > 63 ||
+      !subdomainRegex.test(subdomain)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid website subdomain.",
+      });
+    }
+
+    const website = await EscortWebsiteModel.findOne({
+      "domain.type": "subdomain",
+      "domain.subdomain": subdomain,
+      reviewStatus: "approved",
+      status: "published",
+      deploymentStatus: "deployed",
+    })
+      .select("templateCode layoutKey customTheme content seo domain.subdomain")
+      .lean();
+
+    if (!website) {
+      return res.status(404).json({
+        success: false,
+        message: "Website not found or not available.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Website fetched successfully.",
+      data: {
+        templateCode: website.templateCode,
+        layoutKey: website.layoutKey,
+        customTheme: website.customTheme,
+        content: website.content,
+        seo: website.seo,
+        subdomain: website.domain?.subdomain,
+      },
+    });
+  } catch (error) {
+    console.error("getPublicWebsite error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch website.",
+    });
+  }
+};

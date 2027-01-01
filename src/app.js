@@ -29,6 +29,7 @@ import websiteTemplateRouter from "./routes/websiteTemplateRoutes.js";
 import erscortWebsiteRouter from "./routes/escortWebsiteRouter.js";
 import websiteBuilderPlanRouter from "./routes/websitebuilderPlanRoute.js";
 import websiteManagementRouter from "./routes/websiteManagement.route.js";
+import sitemapRouter from "./routes/sitemapRoutes.js";
 
 const app = express();
 
@@ -102,6 +103,7 @@ app.get("/health", (req, res) => {
 app.set("trust proxy", true);
 
 /* Routes */
+app.use("/", sitemapRouter);
 app.use("/dashboard", dashboardRouter);
 app.use("/geo", geoRouter);
 app.use("/admin", adminRouter);
@@ -126,7 +128,6 @@ app.use("/banner", bannerRouter);
 app.use("/reels", reelsRouter);
 app.use("/feedback", feedbackRouter);
 app.use("/websitemanagement", websiteManagementRouter);
-
 
 // Live Cam Module Routes
 app.use("/livecam", liveCamRouter);

@@ -4,6 +4,7 @@ import upload from "../middleware/multer.js";
 import {
   getEscortDetails,
   getMyWebsite,
+  getPublicWebsite,
   saveStep3Content,
   submitWebsiteForReview,
 } from "../controllers/escortWebsite.controller.js";
@@ -39,5 +40,8 @@ erscortWebsiteRouter.post(
   protect(["Escort"]),
   submitWebsiteForReview,
 );
+
+// Public website - no authentication required
+erscortWebsiteRouter.get("/public/:subdomain", getPublicWebsite);
 
 export default erscortWebsiteRouter;
